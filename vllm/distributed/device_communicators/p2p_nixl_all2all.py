@@ -143,8 +143,11 @@ _DEFER_COMBINE = os.environ.get("VLLM_P2P_NIXL_DEFER_COMBINE", "1") != "0"
 # transfer() copies the rows into the socket on the calling thread and
 # releases the GIL meanwhile, so the micro-batch thread goes on with its
 # kernels instead of waiting for the packing and doing the copy. The agent
-# and the WRITE bookkeeping are guarded by one lock. Unset or 0: the
-# micro-batch thread posts (VLLM_P2P_NIXL_DEFER_COMBINE for the combines).
+# and the WRITE bookkeeping are guarded by one lock. While a job is pending,
+# the polling loops let go of the GIL on every pass: they never release it
+# otherwise, so the thread would wait the switch interval (5 ms) to get it
+# back after the event and after transfer(). Unset or 0: the micro-batch
+# thread posts (VLLM_P2P_NIXL_DEFER_COMBINE for the combines).
 _SEND_THREAD = os.environ.get("VLLM_P2P_NIXL_SEND_THREAD", "0") == "1"
 # Send thread: pause between looks at a region's previous gather.
 SEND_POLL_S = 50e-6
@@ -592,6 +595,9 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
                 )
             if finished:
                 return
+            if self._sending:
+                # Let a send thread job take the GIL (see the setting).
+                time.sleep(0)
             if time.monotonic() > deadline:
                 raise RuntimeError(f"p2p_nixl: {what} did not finish in time")
 
