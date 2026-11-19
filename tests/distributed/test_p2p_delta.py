@@ -56,19 +56,59 @@ EPS = 1e-6
 
 class FakeNixl:
     """A NIXL stand-in: a WRITE is a host memory copy done when posted, and
-    notifications land in the peer's inbox."""
+    notifications land in the peer's inbox. With ``lazy``, a WRITE stays in
+    flight after the post and completes (rows, then notification) once any
+    agents have checked states or notifications ``ticks`` times since, as if
+    the network moved it meanwhile."""
+
+    lazy = False
+    ticks = 5
 
     def __init__(self) -> None:
         self.agents: dict[str, FakeAgent] = {}
+        self.in_flight: list[FakeWrite] = []
         self.module = types.ModuleType("nixl")
         self.module.nixl_agent = lambda name, config: FakeAgent(self, name)
         self.module.nixl_agent_config = lambda **kwargs: kwargs
+
+    def progress(self) -> None:
+        still = []
+        for write in self.in_flight:
+            write.age += 1
+            if write.age >= self.ticks:
+                write.complete()
+            else:
+                still.append(write)
+        self.in_flight = still
+
+
+class FakeWrite:
+    def __init__(self, agent, src, dst, peer, notif) -> None:
+        self.agent, self.src, self.dst, self.peer, self.notif = (
+            agent,
+            src,
+            dst,
+            peer,
+            notif,
+        )
+        self.done = False
+        self.age = 0
+
+    def complete(self) -> None:
+        for (s_addr, s_len, _), (d_addr, d_len, _) in zip(
+            self.src, self.dst, strict=True
+        ):
+            assert s_len == d_len
+            ctypes.memmove(d_addr, s_addr, s_len)
+        self.agent.send_notif(self.peer, self.notif)
+        self.done = True
 
 
 class FakeAgent:
     def __init__(self, world: FakeNixl, name: str) -> None:
         self.world, self.name = world, name
         self.inbox: dict[str, list[bytes]] = {}
+        self.handles: dict[int, FakeWrite] = {}
         world.agents[name] = self
 
     def register_memory(self, tensors):
@@ -85,10 +125,15 @@ class FakeAgent:
 
     def initialize_xfer(self, op, src, dst, peer, notif):
         assert op == "WRITE"
-        return src, dst, peer, notif
+        return [src, dst, peer, notif]
 
     def transfer(self, handle):
         src, dst, peer, notif = handle
+        if self.world.lazy:
+            write = FakeWrite(self, src, dst, peer, notif)
+            self.world.in_flight.append(write)
+            self.handles[id(handle)] = write
+            return "PROC"
         for (s_addr, s_len, _), (d_addr, d_len, _) in zip(src, dst, strict=True):
             assert s_len == d_len
             ctypes.memmove(d_addr, s_addr, s_len)
@@ -96,15 +141,21 @@ class FakeAgent:
         return "DONE"
 
     def check_xfer_state(self, handle):
-        return "DONE"
+        write = self.handles.get(id(handle))
+        if write is None:
+            return "DONE"
+        self.world.progress()
+        return "DONE" if write.done else "PROC"
 
     def release_xfer_handle(self, handle):
-        pass
+        self.handles.pop(id(handle), None)
 
     def send_notif(self, peer, notif):
         self.world.agents[peer].inbox.setdefault(self.name, []).append(notif)
 
     def get_new_notifs(self):
+        if self.world.lazy:
+            self.world.progress()
         new, self.inbox = self.inbox, {}
         return new
 
@@ -255,13 +306,16 @@ def run(
     norm,
     combine=None,
     tables=None,
+    pump=0,
 ):
     """Run every forward through one world (``mode`` "off", a delta mode or a
     ``delta_dispatch`` mapping; ``combine`` the combine settings; ``tables``
     per-layer expert -> rank tables). Returns per (forward, layer, rank,
     micro-batch) the output, the expert input rows (x, ids, weights; the
     first num_recv) and the receive counts, and for stateful modes both
-    sides' states after every layer."""
+    sides' states after every layer. ``pump``: after the combines are sent,
+    poll every engine that many times (the ranks run one after the other here,
+    so a combine staged for later is posted by its rank's polling loops)."""
     if mode == "off":
         engines = make_engines(monkeypatch, world, ubatches)
     else:
@@ -342,6 +396,9 @@ def run(
                         "recv_counts": list(plan.recv_counts),
                         "out": result,
                     }
+            for _ in range(pump):
+                for engine in engines:
+                    engine._service_writes()
             for u in range(ubatches):
                 current["u"] = u
                 for r in range(world):
@@ -594,6 +651,128 @@ def test_lossy_modes_keep_own_rows_exact(monkeypatch, world, settings, fixed):
         for r, u, dest, t in rows:
             attn = per_rank[r][0][u][dest * tokens[r, u] + t]
             assert torch.equal(attn, per_rank[dest][1][u][r * MAX_TOKENS + t])
+
+
+@pytest.mark.parametrize("serial", [False, True])
+@pytest.mark.parametrize("defer", [False, True])
+@pytest.mark.parametrize(
+    "mode,combine",
+    [
+        ("off", None),
+        ("delta_fp32", None),
+        ({"mode": "delta_nvfp4", "first": "nvfp4"}, {"mode": "nvfp4", "ef": True}),
+    ],
+)
+@pytest.mark.parametrize("world", [2, 4])
+def test_write_order_settings_keep_outputs(
+    monkeypatch, world, mode, combine, defer, serial
+):
+    """VLLM_P2P_NIXL_DEFER_COMBINE (combines staged until their copy is seen
+    done) and VLLM_P2P_NIXL_SERIAL_WRITES (one WRITE in flight per peer), with
+    WRITEs that stay in flight after the post, give the same expert inputs,
+    outputs and states as posting every WRITE at once."""
+    from vllm.distributed.device_communicators import p2p_nixl_all2all as nixl_mod
+
+    ubatches = 2
+    gen = torch.Generator().manual_seed(500 + world)
+    norm = FusedAddNorm(
+        (1 + 0.1 * torch.randn(HIDDEN, generator=gen)).to(torch.bfloat16)
+    )
+    coef = 0.2 * torch.randn(NUM_EXPERTS, generator=gen)
+    forwards = make_forwards(world, ubatches, norm, gen)
+    args = (monkeypatch, world, ubatches, False, forwards, coef, mode, 1.0, norm)
+    monkeypatch.setattr(nixl_mod, "_DEFER_COMBINE", False)
+    monkeypatch.setattr(nixl_mod, "_SERIAL_WRITES", False)
+    base, base_states = run(*args, combine=combine)
+
+    monkeypatch.setattr(nixl_mod, "_DEFER_COMBINE", defer)
+    monkeypatch.setattr(nixl_mod, "_SERIAL_WRITES", serial)
+    monkeypatch.setattr(FakeNixl, "lazy", True)
+
+    # The copies count as run only after three looks (on CPU they are done
+    # at once), so the combines are staged and posted by the polling loops.
+    def slow_stream_done(self):
+        looks = [0]
+
+        def done():
+            looks[0] += 1
+            return looks[0] > 3
+
+        return done
+
+    monkeypatch.setattr(nixl_mod.P2pNixlAll2AllEngine, "_stream_done", slow_stream_done)
+    staged = []
+    pending_post = nixl_mod._PendingPost
+    monkeypatch.setattr(
+        nixl_mod, "_PendingPost", lambda *a: staged.append(a) or pending_post(*a)
+    )
+    got, got_states = run(*args, combine=combine, pump=8)
+    for key, plain in base.items():
+        for name in ("x", "ids", "weights", "out"):
+            assert torch.equal(got[key][name], plain[name]), (key, name)
+        assert got[key]["recv_counts"] == plain["recv_counts"]
+    for key, per_rank in base_states.items():
+        for a, b in zip(per_rank, got_states[key], strict=True):
+            if a is None:
+                assert b is None
+                continue
+            for side in (0, 1):
+                for u in a[side]:
+                    assert torch.equal(a[side][u], b[side][u]), (key, side, u)
+    assert bool(staged) == defer
+
+
+def test_serial_writes_keep_one_in_flight_per_peer(monkeypatch):
+    """With VLLM_P2P_NIXL_SERIAL_WRITES a WRITE to a peer that has one in
+    flight waits in its queue; the polling loops post the queue in order, one
+    at a time, and a slot's wait covers its queued WRITEs."""
+    from vllm.distributed.device_communicators import p2p_nixl_all2all as nixl_mod
+
+    monkeypatch.setattr(nixl_mod, "_SERIAL_WRITES", True)
+    monkeypatch.setattr(FakeNixl, "lazy", True)
+    monkeypatch.setattr(FakeNixl, "ticks", 3)
+    sender, receiver = make_engines(monkeypatch, 2, 2)
+    world = sender.agent.world
+    key = ("recv0", (HIDDEN,), torch.bfloat16)
+    rows = sender._sends[key]
+    rb = rows.stride(0) * rows.element_size()
+    local = [(key, rows.data_ptr(), rb)]
+    for slot, notif in ((0, b"a"), (1, b"b"), (0, b"c")):
+        sender._write(slot, 1, local, 2, notif)
+    assert [w.notif for w in sender._queued_writes[1]] == [b"b", b"c"]
+    arrived = []
+    for _ in range(100):
+        assert len([w for w in world.in_flight if w.peer == receiver.agent.name]) <= 1
+        sender._service_writes()
+        arrived += receiver.agent.inbox.pop(sender.agent.name, [])
+        if not sender._writes:
+            break
+    assert arrived == [b"a", b"b", b"c"]
+    assert not sender._queued_writes[1] and not sender._active_write
+
+
+def test_deferred_combines_keep_slot_order(monkeypatch):
+    """A staged combine waits for its copy and for the combines staged before
+    it on the same slot; another slot's ready one goes first, and a slot's
+    wait covers its staged combines."""
+    (engine,) = make_engines(monkeypatch, 1, 2)
+    looks = {"a": 0}
+
+    def a_ready():
+        # Ready only after the wait below has looked at it a few times.
+        looks["a"] += 1
+        return looks["a"] > 5
+
+    ready = {"a": a_ready, "b": lambda: True, "c": lambda: True}
+    posted = []
+    for slot, name in ((0, "a"), (0, "b"), (1, "c")):
+        engine._defer(slot, ready[name], lambda n=name: posted.append(n))
+    assert posted == ["c"]
+    assert [p.slot for p in engine._pending_posts] == [0, 0]
+    engine._service_writes()
+    assert posted == ["c"]
+    engine._finish_writes(0)
+    assert posted == ["c", "a", "b"] and not engine._pending_posts
 
 
 def test_ranks_must_share_settings(monkeypatch):
