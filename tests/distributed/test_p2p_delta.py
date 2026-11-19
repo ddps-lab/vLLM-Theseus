@@ -67,19 +67,22 @@ class FakeNixl:
     def __init__(self) -> None:
         self.agents: dict[str, FakeAgent] = {}
         self.in_flight: list[FakeWrite] = []
+        # The ranks' send threads post while other ranks poll.
+        self.lock = threading.RLock()
         self.module = types.ModuleType("nixl")
         self.module.nixl_agent = lambda name, config: FakeAgent(self, name)
         self.module.nixl_agent_config = lambda **kwargs: kwargs
 
     def progress(self) -> None:
-        still = []
-        for write in self.in_flight:
-            write.age += 1
-            if write.age >= self.ticks:
-                write.complete()
-            else:
-                still.append(write)
-        self.in_flight = still
+        with self.lock:
+            still = []
+            for write in self.in_flight:
+                write.age += 1
+                if write.age >= self.ticks:
+                    write.complete()
+                else:
+                    still.append(write)
+            self.in_flight = still
 
 
 class FakeWrite:
@@ -128,6 +131,10 @@ class FakeAgent:
         return [src, dst, peer, notif]
 
     def transfer(self, handle):
+        with self.world.lock:
+            return self._transfer(handle)
+
+    def _transfer(self, handle):
         src, dst, peer, notif = handle
         if self.world.lazy:
             write = FakeWrite(self, src, dst, peer, notif)
@@ -151,13 +158,15 @@ class FakeAgent:
         self.handles.pop(id(handle), None)
 
     def send_notif(self, peer, notif):
-        self.world.agents[peer].inbox.setdefault(self.name, []).append(notif)
+        with self.world.lock:
+            self.world.agents[peer].inbox.setdefault(self.name, []).append(notif)
 
     def get_new_notifs(self):
-        if self.world.lazy:
-            self.world.progress()
-        new, self.inbox = self.inbox, {}
-        return new
+        with self.world.lock:
+            if self.world.lazy:
+                self.world.progress()
+            new, self.inbox = self.inbox, {}
+            return new
 
 
 def make_engines(monkeypatch, world, num_slots, kwargs_of=lambda rank: {}):
@@ -653,6 +662,7 @@ def test_lossy_modes_keep_own_rows_exact(monkeypatch, world, settings, fixed):
             assert torch.equal(attn, per_rank[dest][1][u][r * MAX_TOKENS + t])
 
 
+@pytest.mark.parametrize("send", [False, True])
 @pytest.mark.parametrize("serial", [False, True])
 @pytest.mark.parametrize("defer", [False, True])
 @pytest.mark.parametrize(
@@ -665,12 +675,13 @@ def test_lossy_modes_keep_own_rows_exact(monkeypatch, world, settings, fixed):
 )
 @pytest.mark.parametrize("world", [2, 4])
 def test_write_order_settings_keep_outputs(
-    monkeypatch, world, mode, combine, defer, serial
+    monkeypatch, world, mode, combine, defer, serial, send
 ):
     """VLLM_P2P_NIXL_DEFER_COMBINE (combines staged until their copy is seen
-    done) and VLLM_P2P_NIXL_SERIAL_WRITES (one WRITE in flight per peer), with
-    WRITEs that stay in flight after the post, give the same expert inputs,
-    outputs and states as posting every WRITE at once."""
+    done), VLLM_P2P_NIXL_SERIAL_WRITES (one WRITE in flight per peer) and
+    VLLM_P2P_NIXL_SEND_THREAD (a thread posts the WRITEs), with WRITEs that
+    stay in flight after the post, give the same expert inputs, outputs and
+    states as posting every WRITE at once."""
     from vllm.distributed.device_communicators import p2p_nixl_all2all as nixl_mod
 
     ubatches = 2
@@ -683,10 +694,12 @@ def test_write_order_settings_keep_outputs(
     args = (monkeypatch, world, ubatches, False, forwards, coef, mode, 1.0, norm)
     monkeypatch.setattr(nixl_mod, "_DEFER_COMBINE", False)
     monkeypatch.setattr(nixl_mod, "_SERIAL_WRITES", False)
+    monkeypatch.setattr(nixl_mod, "_SEND_THREAD", False)
     base, base_states = run(*args, combine=combine)
 
     monkeypatch.setattr(nixl_mod, "_DEFER_COMBINE", defer)
     monkeypatch.setattr(nixl_mod, "_SERIAL_WRITES", serial)
+    monkeypatch.setattr(nixl_mod, "_SEND_THREAD", send)
     monkeypatch.setattr(FakeNixl, "lazy", True)
 
     # The copies count as run only after three looks (on CPU they are done
@@ -719,7 +732,45 @@ def test_write_order_settings_keep_outputs(
             for side in (0, 1):
                 for u in a[side]:
                     assert torch.equal(a[side][u], b[side][u]), (key, side, u)
-    assert bool(staged) == defer
+    # With the send thread the combines go to it instead of being staged.
+    assert bool(staged) == (defer and not send)
+
+
+def test_send_thread_errors_reach_the_waits(monkeypatch):
+    """A post that fails on the send thread surfaces in the next host wait."""
+    from vllm.distributed.device_communicators import p2p_nixl_all2all as nixl_mod
+
+    monkeypatch.setattr(nixl_mod, "_SEND_THREAD", True)
+    (engine,) = make_engines(monkeypatch, 1, 2)
+
+    def broken():
+        raise ValueError("post failed")
+
+    engine._hand_over(0, broken)
+    with pytest.raises(RuntimeError, match="send thread failed") as info:
+        engine._finish_writes(0)
+    assert isinstance(info.value.__cause__, ValueError)
+
+
+def test_slot_waits_cover_the_send_thread(monkeypatch):
+    """A slot's WRITE wait returns only after the send thread has run what
+    was handed over for that slot (the send buffers are reused after it)."""
+    from vllm.distributed.device_communicators import p2p_nixl_all2all as nixl_mod
+
+    monkeypatch.setattr(nixl_mod, "_SEND_THREAD", True)
+    (engine,) = make_engines(monkeypatch, 1, 2)
+    gate, done = threading.Event(), []
+
+    def slow():
+        gate.wait(timeout=10)
+        done.append(1)
+
+    engine._hand_over(1, slow)
+    timer = threading.Timer(0.2, gate.set)
+    timer.start()
+    engine._finish_writes(1)
+    assert done == [1]
+    timer.join()
 
 
 def test_serial_writes_keep_one_in_flight_per_peer(monkeypatch):
