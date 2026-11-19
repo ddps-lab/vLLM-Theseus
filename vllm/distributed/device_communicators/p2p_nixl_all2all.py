@@ -241,12 +241,13 @@ class _SendThread:
         while True:
             slot, event, gathered, post = self.jobs.get()
             try:
-                if event is not None:
-                    event.synchronize()
-                if gathered is not None:
-                    while not gathered():
-                        time.sleep(SEND_POLL_S)
-                with engine._lock:
+                with _profile_range(f"p2p_nixl.send_wait[{slot}]"):
+                    if event is not None:
+                        event.synchronize()
+                    if gathered is not None:
+                        while not gathered():
+                            time.sleep(SEND_POLL_S)
+                with _profile_range(f"p2p_nixl.send_post[{slot}]"), engine._lock:
                     post()
             except BaseException as e:  # noqa: BLE001 - re-raised by the waits
                 engine._send_error = e
