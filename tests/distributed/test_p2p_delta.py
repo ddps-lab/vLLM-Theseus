@@ -11,8 +11,10 @@ too).
 """
 
 import ctypes
+import statistics
 import sys
 import threading
+import time
 import types
 
 import pytest
@@ -771,6 +773,26 @@ def test_slot_waits_cover_the_send_thread(monkeypatch):
     engine._finish_writes(1)
     assert done == [1]
     timer.join()
+
+
+def test_waits_let_the_send_thread_take_the_gil(monkeypatch):
+    """A send thread job that waits without the GIL (the event, transfer())
+    gets it back promptly while the micro-batch thread polls: the polling
+    loops would otherwise hold it for the switch interval (5 ms) each time."""
+    from vllm.distributed.device_communicators import p2p_nixl_all2all as nixl_mod
+
+    monkeypatch.setattr(nixl_mod, "_SEND_THREAD", True)
+    (engine,) = make_engines(monkeypatch, 1, 2)
+    nap = 0.001
+    took = []
+    for _ in range(15):
+        start = time.perf_counter()
+        engine._hand_over(0, lambda: time.sleep(nap))
+        engine._finish_writes(0)
+        took.append(time.perf_counter() - start)
+    # Each job takes the GIL back twice (from the queue, after its nap); a
+    # loop that holds it costs at least one switch interval.
+    assert statistics.median(took) < nap + sys.getswitchinterval() / 2, took
 
 
 def test_serial_writes_keep_one_in_flight_per_peer(monkeypatch):
