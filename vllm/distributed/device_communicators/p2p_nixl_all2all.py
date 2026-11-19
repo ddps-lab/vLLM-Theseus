@@ -292,6 +292,12 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         # slot -> its views of the delta pack buffers (delta_packs).
         self._delta_pack_views: dict[int, tuple[torch.Tensor, ...]] = {}
         self._register_agents()
+        logger.info(
+            "p2p_nixl engine rank %d: defer_combine=%s serial_writes=%s",
+            self.rank,
+            _DEFER_COMBINE,
+            _SERIAL_WRITES,
+        )
 
     # ---------------------------------------------------------------- setup
     def _alloc(self, key: tuple) -> None:
