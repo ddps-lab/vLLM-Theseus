@@ -64,6 +64,15 @@ which has the same layout, one of those copies was seen never to return.
 
 The NIXL agent runs NIXL's progress thread (NIXL's default).
 
+Combine posting (``VLLM_P2P_NIXL_DEFER_COMBINE``, on by default, as the AFD
+connector's FFN does): ``combine_send`` copies the partial sums into the
+pinned send buffer and returns at once; the WRITEs are posted from the polling
+loops as soon as that copy (so the experts) has run, so the micro-batch
+thread does not wait for the experts before it moves on. Off: it waits and
+posts in ``combine_send``. ``VLLM_P2P_NIXL_SERIAL_WRITES=1`` keeps at most one
+WRITE in flight per peer, like the AFD connector's ``AFD_NIXL_SERIAL_WRITES``
+(see the setting).
+
 [theseus p2p_delta] Delta dispatch (``delta_row_bytes`` > 0, driven by
 ``prepare_finalize/p2p_delta.py``): the hidden region is replaced by a byte
 region of ``delta_row_bytes`` per row (the widest row format of
@@ -85,7 +94,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -109,6 +120,24 @@ TRANSFER_TIMEOUT_S = 120.0
 # NIXL memory type of the regions and send buffers: pinned host memory, device
 # id 0 (see "Host staging" in the module docstring).
 NIXL_MEM_TYPE = "DRAM"
+# VLLM_P2P_NIXL_SERIAL_WRITES=1: keep at most one WRITE in flight per peer
+# (the AFD connector's AFD_NIXL_SERIAL_WRITES). NIXL sends the notification of
+# a WRITE only after a flush of the endpoint that follows its rows, so with
+# several WRITEs to one peer in flight (the micro-batches' dispatch and
+# combine) the notification of the first waits behind the rows of the later
+# ones. With this on, a WRITE to a peer that still has one in flight is queued
+# and posted from the polling loops once that one is seen complete. Unset or
+# 0: every WRITE is posted at once.
+_SERIAL_WRITES = os.environ.get("VLLM_P2P_NIXL_SERIAL_WRITES", "0") == "1"
+# VLLM_P2P_NIXL_DEFER_COMBINE (default 1): post the combine WRITEs from the
+# polling loops once the partial sums are staged (see the module docstring);
+# 0: wait for them and post in combine_send.
+_DEFER_COMBINE = os.environ.get("VLLM_P2P_NIXL_DEFER_COMBINE", "1") != "0"
+# States of a NIXL transfer, and the one reported for a queued WRITE.
+XFER_IN_FLIGHT = "PROC"
+XFER_DONE = "DONE"
+XFER_FAILED = "ERR"
+XFER_QUEUED = "QUEUED"
 
 
 def _agent_name(rank: int) -> str:
@@ -150,6 +179,29 @@ class _PendingReceive:
     plan: P2pAll2AllPlan | None = None
     # [theseus p2p_delta] bytes of a compressed combine row (0: plain rows)
     row_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class _QueuedWrite:
+    """A WRITE held back while another one to the same peer is in flight
+    (``VLLM_P2P_NIXL_SERIAL_WRITES``): the NIXL descriptors of its source and
+    destination and the notification the peer gets with it."""
+
+    slot: int
+    peer: int
+    src: list[tuple[int, int, int]]
+    dst: list[tuple[int, int, int]]
+    notif: bytes
+
+
+@dataclass(frozen=True)
+class _PendingPost:
+    """Combine WRITEs of ``slot`` staged but not yet posted
+    (``VLLM_P2P_NIXL_DEFER_COMBINE``): ``post`` runs once ``ready`` holds."""
+
+    slot: int
+    ready: Callable[[], bool]
+    post: Callable[[], None]
 
 
 class P2pNixlAll2AllEngine(P2pAll2AllEngine):
@@ -200,8 +252,15 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         # regions, exchanged over the NCCL group.
         self._peer_regions: dict[tuple, list[tuple[int, int]]] = {}
         self._peer_agents: dict[int, str] = {}
-        # slot -> WRITE handles posted and not yet seen complete.
+        # slot -> WRITEs not yet seen complete: the NIXL handle of a posted
+        # one, a _QueuedWrite for one waiting for its peer.
         self._writes: dict[int, list[Any]] = {}
+        # VLLM_P2P_NIXL_SERIAL_WRITES: peer -> handle of its WRITE in flight,
+        # and peer -> the WRITEs waiting behind it, in the order issued.
+        self._active_write: dict[int, Any] = {}
+        self._queued_writes: dict[int, deque[_QueuedWrite]] = {}
+        # VLLM_P2P_NIXL_DEFER_COMBINE: combines staged, not yet posted.
+        self._pending_posts: list[_PendingPost] = []
         self._notifs: dict[str, list[bytes]] = {}
         # (slot, "d" | "c") -> rows in flight towards this rank.
         self._pending: dict[tuple[int, str], _PendingReceive] = {}
@@ -355,34 +414,92 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
             dst.append(
                 (peer_addr + first_row * peer_row_bytes, count * peer_row_bytes, 0)
             )
+        self._post_write(_QueuedWrite(slot, peer, src, dst, notif))
+
+    def _post_write(self, write: _QueuedWrite) -> str:
+        """Post ``write`` now, or queue it behind the WRITE in flight to its
+        peer when ``VLLM_P2P_NIXL_SERIAL_WRITES`` is on. Either way it stays
+        in ``_writes`` of its slot until it is seen complete, so the waits on
+        a slot cover a queued WRITE as well."""
+        if _SERIAL_WRITES and write.peer in self._active_write:
+            self._queued_writes.setdefault(write.peer, deque()).append(write)
+            self._writes.setdefault(write.slot, []).append(write)
+            _mark(f"p2p_nixl.write_queued[{write.slot}:{write.peer}]")
+            return XFER_QUEUED
+        return self._start_write(write)
+
+    def _start_write(self, write: _QueuedWrite) -> str:
         handle = self.agent.initialize_xfer(
             "WRITE",
-            self.agent.get_xfer_descs(src, NIXL_MEM_TYPE),
-            self.agent.get_xfer_descs(dst, NIXL_MEM_TYPE),
-            self._peer_agents[peer],
-            notif,
+            self.agent.get_xfer_descs(write.src, NIXL_MEM_TYPE),
+            self.agent.get_xfer_descs(write.dst, NIXL_MEM_TYPE),
+            self._peer_agents[write.peer],
+            write.notif,
         )
         state = self.agent.transfer(handle)
-        _mark(f"p2p_nixl.write_post[{slot}:{notif.decode()}:{peer}]")
-        if state == "ERR":
-            raise RuntimeError(f"p2p_nixl: WRITE to rank {peer} failed to post")
-        self._writes.setdefault(slot, []).append(handle)
+        _mark(f"p2p_nixl.write_post[{write.slot}:{write.notif.decode()}:{write.peer}]")
+        if state == XFER_FAILED:
+            raise RuntimeError(f"p2p_nixl: WRITE to rank {write.peer} failed to post")
+        self._writes.setdefault(write.slot, []).append(handle)
+        # A WRITE that completed at the post has sent its notification
+        # already, so it holds nothing back.
+        if _SERIAL_WRITES and state != XFER_DONE:
+            self._active_write[write.peer] = handle
+        return state
+
+    def _start_queued_writes(self, done: list[Any]) -> None:
+        """``VLLM_P2P_NIXL_SERIAL_WRITES``: the WRITEs of ``done`` have
+        completed; post the queued WRITEs of each of their peers, in the order
+        they were issued, up to the first that stays in flight."""
+        for peer, handle in list(self._active_write.items()):
+            if not any(handle is finished for finished in done):
+                continue
+            del self._active_write[peer]
+            queue = self._queued_writes.get(peer)
+            while queue and peer not in self._active_write:
+                write = queue.popleft()
+                waiting = self._writes[write.slot]
+                waiting.remove(write)
+                if not waiting:
+                    del self._writes[write.slot]
+                self._start_write(write)
+
+    def _post_ready_combines(self) -> None:
+        """``VLLM_P2P_NIXL_DEFER_COMBINE``: post the staged combines whose
+        partial sums are in host memory, keeping each slot's order."""
+        blocked: set[int] = set()
+        kept: list[_PendingPost] = []
+        for pending in self._pending_posts:
+            if pending.slot in blocked or not pending.ready():
+                blocked.add(pending.slot)
+                kept.append(pending)
+                continue
+            pending.post()
+        self._pending_posts = kept
 
     def _service_writes(self) -> None:
-        """Release the WRITEs that have completed, without blocking.
+        """Make progress without blocking: post the staged combines that are
+        ready and release the WRITEs that have completed.
 
         NIXL sends the notification of a WRITE that was still in flight when
         it was posted only once its state is checked, so every host wait
         calls this in its loop and the peers see the rows promptly.
         """
+        if self._pending_posts:
+            self._post_ready_combines()
+        done: list[Any] = []
         for slot, handles in list(self._writes.items()):
             remaining: list[Any] = []
             for handle in handles:
-                state = self.agent.check_xfer_state(handle)
-                if state == "PROC":
+                if isinstance(handle, _QueuedWrite):
                     remaining.append(handle)
-                elif state == "DONE":
+                    continue
+                state = self.agent.check_xfer_state(handle)
+                if state == XFER_IN_FLIGHT:
+                    remaining.append(handle)
+                elif state == XFER_DONE:
                     self.agent.release_xfer_handle(handle)
+                    done.append(handle)
                     _mark(f"p2p_nixl.write_done[{slot}]")
                 else:
                     raise RuntimeError(f"p2p_nixl: WRITE ended in state {state}")
@@ -390,6 +507,8 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
                 self._writes[slot] = remaining
             else:
                 del self._writes[slot]
+        if _SERIAL_WRITES and done:
+            self._start_queued_writes(done)
 
     def _wait_until(self, done: Callable[[], bool], what: str) -> None:
         """Poll ``done`` (servicing the WRITEs meanwhile) until it holds."""
@@ -402,8 +521,25 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
                 raise RuntimeError(f"p2p_nixl: {what} did not finish in time")
 
     def _finish_writes(self, slot: int) -> None:
-        """Wait until the WRITEs posted for ``slot`` have completed."""
-        self._wait_until(lambda: slot not in self._writes, "WRITE")
+        """Wait until the WRITEs of ``slot`` (staged, queued or posted) have
+        completed."""
+
+        def done() -> bool:
+            if slot in self._writes:
+                return False
+            return not any(p.slot == slot for p in self._pending_posts)
+
+        self._wait_until(done, "WRITE")
+
+    def _defer(
+        self, slot: int, ready: Callable[[], bool], post: Callable[[], None]
+    ) -> None:
+        """Post now if ``ready`` already holds and nothing of ``slot`` is
+        staged before it, else stage it for the polling loops."""
+        if ready() and not any(p.slot == slot for p in self._pending_posts):
+            post()
+        else:
+            self._pending_posts.append(_PendingPost(slot, ready, post))
 
     def _collect_notifs(self) -> None:
         for name, notifs in self.agent.get_new_notifs().items():
@@ -459,8 +595,24 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         peer (all keys in it, one notification). A dispatch notifies every
         peer with its row count (``<notif>:<rows>``, a bare notification for
         zero rows); a combine notifies only the peers it WRITES to."""
-        R = self.max_tokens_per_rank
         self._wait_until(self._stream_done(), "packing")
+        if send_counts[self.rank]:
+            gathered = self._gathered.get((slot, kind))
+            if gathered is not None:
+                self._wait_until(gathered, "previous gather")
+        self._post_now(slot, kind, packed, send_counts, notif)
+
+    def _post_now(
+        self,
+        slot: int,
+        kind: str,
+        packed: list[tuple[tuple, torch.Tensor]],
+        send_counts: list[int],
+        notif: bytes,
+    ) -> None:
+        """``_post`` once the rows are in host memory and the local share's
+        region is free (its previous gather has run)."""
+        R = self.max_tokens_per_rank
         # (key, address of the first row, row bytes) of every packed tensor.
         sources = [
             (key, rows.data_ptr(), rows.stride(0) * rows.element_size())
@@ -470,9 +622,6 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         for peer, count in enumerate(send_counts):
             if peer == self.rank:
                 if count:
-                    gathered = self._gathered.get((slot, kind))
-                    if gathered is not None:
-                        self._wait_until(gathered, "previous gather")
                     for key, rows in packed:
                         region = self._regions[key][self._slot_rows(slot)]
                         region[self.rank * R : self.rank * R + count].copy_(
@@ -622,8 +771,25 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         # the WRITE.
         staged.copy_(partial, non_blocking=True)
         notif = f"c{plan.seq}".encode()
+        packed = [(key, staged)]
+        counts = list(plan.recv_counts)
         with _profile_range(f"p2p_nixl.combine_post[{slot}]"):
-            self._post(slot, "c", [(key, staged)], plan.recv_counts, notif)
+            if _DEFER_COMBINE:
+                staged_done = self._stream_done()
+                gathered = (
+                    self._gathered.get((slot, "c")) if counts[self.rank] else None
+                )
+
+                def ready() -> bool:
+                    return staged_done() and (gathered is None or gathered())
+
+                def post() -> None:
+                    self._post_now(slot, "c", packed, counts, notif)
+                    _mark(f"p2p_nixl.combine_posted[{slot}]")
+
+                self._defer(slot, ready, post)
+            else:
+                self._post(slot, "c", packed, counts, notif)
         self._pending[(slot, "c")] = _PendingReceive(
             notif=notif, keys=[key], recv_counts=plan.send_counts
         )
@@ -681,18 +847,7 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
                 )
             src.append((addr, size, 0))
             dst.append((peer_addr + first_row * peer_row_bytes, size, 0))
-        handle = self.agent.initialize_xfer(
-            "WRITE",
-            self.agent.get_xfer_descs(src, NIXL_MEM_TYPE),
-            self.agent.get_xfer_descs(dst, NIXL_MEM_TYPE),
-            self._peer_agents[peer],
-            notif,
-        )
-        state = self.agent.transfer(handle)
-        _mark(f"p2p_nixl.write_post[{slot}:{notif.decode()}:{peer}]")
-        if state == "ERR":
-            raise RuntimeError(f"p2p_nixl: WRITE to rank {peer} failed to post")
-        self._writes.setdefault(slot, []).append(handle)
+        self._post_write(_QueuedWrite(slot, peer, src, dst, notif))
 
     def _wait_rows_bytes(
         self, prefix: bytes, peers: list[int]
@@ -885,16 +1040,26 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
             start = sum(plan.send_counts[: self.rank])
             back[start : start + own].copy_(partial[num_in:])
         notif = f"c{plan.seq}".encode()
-        with _profile_range(f"p2p_nixl.combine_post[{slot}]"):
-            self._wait_until(self._stream_done(), "packing")
-            base, row = staged.data_ptr(), 0
-            for peer, count in enumerate(plan.recv_counts):
+        counts = list(plan.recv_counts)
+        base = staged.data_ptr()
+
+        def post() -> None:
+            row = 0
+            for peer, count in enumerate(counts):
                 if peer == self.rank:
                     continue
                 if count:
                     span = (wire, base + row * size, count * size)
                     self._write_spans(slot, peer, [span], notif)
                 row += count
+            _mark(f"p2p_nixl.combine_posted[{slot}]")
+
+        with _profile_range(f"p2p_nixl.combine_post[{slot}]"):
+            if _DEFER_COMBINE:
+                self._defer(slot, self._stream_done(), post)
+            else:
+                self._wait_until(self._stream_done(), "packing")
+                post()
         self._pending[(slot, "c")] = _PendingReceive(
             notif=notif,
             keys=[wire],
