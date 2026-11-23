@@ -149,6 +149,23 @@ _DEFER_COMBINE = os.environ.get("VLLM_P2P_NIXL_DEFER_COMBINE", "1") != "0"
 # back after the event and after transfer(). Unset or 0: the micro-batch
 # thread posts (VLLM_P2P_NIXL_DEFER_COMBINE for the combines).
 _SEND_THREAD = os.environ.get("VLLM_P2P_NIXL_SEND_THREAD", "0") == "1"
+# VLLM_P2P_NIXL_HOST_GATHER=0: every rank's share of a receive region goes to
+# the GPU with a copy of its own (the behaviour before this setting: regions x
+# ranks copies per receive). Unset or 1: when the shares of a region are
+# small, they are joined in a pinned host block first and go to the GPU in
+# one copy. What a copy call costs on the host does not depend on its size,
+# so joining pays as long as the host copy of the bytes is cheaper than the
+# calls it saves. A join costs about what _HOST_GATHER_JOIN_COPIES copy calls
+# cost, plus the host copy of the bytes: shares are joined when there are
+# more of them than that and they hold at most _HOST_GATHER_BYTES_PER_COPY
+# bytes per call saved beyond it (decided per region and receive from the
+# sizes that came with the notifications, so the same code serves any number
+# of ranks and any row size; few or large shares keep their direct copies).
+# Same bytes on the GPU either way. The AFD connector's AFD_NIXL_HOST_GATHER
+# does the same.
+_HOST_GATHER = os.environ.get("VLLM_P2P_NIXL_HOST_GATHER", "1") != "0"
+_HOST_GATHER_BYTES_PER_COPY = 64 * 1024
+_HOST_GATHER_JOIN_COPIES = 3
 # Send thread: pause between looks at a region's previous gather.
 SEND_POLL_S = 50e-6
 # States of a NIXL transfer, and the one reported for a queued WRITE.
@@ -222,6 +239,82 @@ class _PendingPost:
     post: Callable[[], None]
 
 
+class _HostStaging:
+    """A pinned host block in which the shares of several ranks are joined
+    before one copy to the GPU. ``unit`` is the size in bytes of one entry
+    of the block's first dimension (a row, or a byte of a flat block), and
+    ``copied`` the event recorded after the last copy out of the block: the
+    block is not written again before that copy has run."""
+
+    __slots__ = ("block", "unit", "copied")
+
+    def __init__(self, block: torch.Tensor) -> None:
+        self.block = block
+        self.unit = block[0].numel() * block.element_size()
+        self.copied: torch.cuda.Event | None = None
+
+    def free(self) -> bool:
+        return self.copied is None or self.copied.query()
+
+
+def _host_staging(share: torch.Tensor, ranks: int, pin: bool) -> _HostStaging | None:
+    """The host block for the shares shaped like ``share`` of ``ranks``
+    ranks: as many entries as joining can ever pay for (None if none)."""
+    unit = share[0].numel() * share.element_size()
+    entries = min(
+        share.shape[0] * ranks,
+        _HOST_GATHER_BYTES_PER_COPY * (ranks - _HOST_GATHER_JOIN_COPIES) // unit,
+    )
+    if entries <= 0:
+        return None
+    block = torch.empty(
+        (entries, *share.shape[1:]), dtype=share.dtype, device="cpu", pin_memory=pin
+    )
+    return _HostStaging(block)
+
+
+def _gather_shares(
+    shares: list[torch.Tensor],
+    sizes: list[int],
+    out: torch.Tensor,
+    staging: _HostStaging | None,
+) -> int:
+    """Copy the first ``sizes[p]`` entries (rows, or bytes of a flat share)
+    of every rank's share one after another into the head of ``out`` on the
+    current stream, asynchronously like a kernel; returns their sum.
+
+    With ``staging``, more than ``_HOST_GATHER_JOIN_COPIES`` shares that are
+    small enough (``_HOST_GATHER_BYTES_PER_COPY`` per copy call saved beyond
+    those) are joined in the host block first and take one copy; a block whose
+    previous copy has not run yet is left alone and the shares go one by one,
+    as without ``staging``."""
+    live = [(share, n) for share, n in zip(shares, sizes, strict=True) if n]
+    if not live:
+        return 0
+    total = sum(n for _, n in live)
+    saved = len(live) - _HOST_GATHER_JOIN_COPIES
+    if (
+        staging is not None
+        and saved > 0
+        and total * staging.unit <= _HOST_GATHER_BYTES_PER_COPY * saved
+        and total <= staging.block.shape[0]
+        and staging.free()
+    ):
+        host = staging.block.narrow(0, 0, total)
+        torch.cat([share.narrow(0, 0, n) for share, n in live], out=host)
+        out.narrow(0, 0, total).copy_(host, non_blocking=True)
+        if out.is_cuda:
+            if staging.copied is None:
+                staging.copied = torch.cuda.Event()
+            staging.copied.record(torch.cuda.current_stream(out.device))
+        return total
+    offset = 0
+    for share, n in live:
+        out.narrow(0, offset, n).copy_(share.narrow(0, 0, n), non_blocking=True)
+        offset += n
+    return total
+
+
 class _SendThread:
     """``VLLM_P2P_NIXL_SEND_THREAD``: posts the WRITEs handed over by
     ``P2pNixlAll2AllEngine._hand_over`` in the order they came."""
@@ -293,6 +386,14 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         # region's shares are R apart).
         self._regions: dict[tuple, torch.Tensor] = {}
         self._gathers: dict[tuple, torch.Tensor] = {}
+        # key -> per slot, every rank's share of the region (cut once) as
+        # rows and as flat bytes, and the host blocks small shares are joined
+        # in (None without VLLM_P2P_NIXL_HOST_GATHER or when joining cannot
+        # pay).
+        self._shares: dict[tuple, list[list[torch.Tensor]]] = {}
+        self._flat_shares: dict[tuple, list[list[torch.Tensor]]] = {}
+        self._stagings: dict[tuple, list[_HostStaging | None]] = {}
+        self._flat_stagings: dict[tuple, list[_HostStaging | None]] = {}
         # Registered send buffers (same size): the WRITE source must be
         # registered memory as well.
         self._sends: dict[tuple, torch.Tensor] = {}
@@ -354,11 +455,13 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         self._delta_pack_views: dict[int, tuple[torch.Tensor, ...]] = {}
         self._register_agents()
         logger.info(
-            "p2p_nixl engine rank %d: defer_combine=%s serial_writes=%s send_thread=%s",
+            "p2p_nixl engine rank %d: defer_combine=%s serial_writes=%s "
+            "send_thread=%s host_gather=%s",
             self.rank,
             _DEFER_COMBINE,
             _SERIAL_WRITES,
             _SEND_THREAD,
+            _HOST_GATHER,
         )
 
     # ---------------------------------------------------------------- setup
@@ -375,6 +478,22 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         self.agent.register_memory([region, send])
         self._regions[key] = region
         self._sends[key] = send
+        R, world = self.max_tokens_per_rank, self.world_size
+        self._shares[key] = [
+            [region[(slot * world + p) * R :][:R] for p in range(world)]
+            for slot in range(self.num_slots)
+        ]
+        self._flat_shares[key] = [
+            [share.view(-1) for share in shares] for shares in self._shares[key]
+        ]
+        for stagings, per_slot in (
+            (self._stagings, self._shares[key]),
+            (self._flat_stagings, self._flat_shares[key]),
+        ):
+            stagings[key] = [
+                _host_staging(shares[0], world, pin) if _HOST_GATHER else None
+                for shares in per_slot
+            ]
         self._gathers[key] = torch.empty((rows, *tail), dtype=dtype, device=self.device)
         if kind not in ("back", "cbytes"):
             # combine_send copies the partial sums straight from the GPU
@@ -772,10 +891,8 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
                     if c and p != self.rank
                 }
             )
-        R = self.max_tokens_per_rank
         num_in = sum(recv_counts)
         for key in pending.keys:
-            region = self._regions[key][self._slot_rows(slot)]
             gather = self._gathers[key][self._slot_rows(slot)]
             if pending.plan is not None:
                 # The rows past num_in may still hold ids of an earlier
@@ -783,14 +900,10 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
                 dirty = (slot, gather.data_ptr())
                 if dirty in self._dirty_rows:
                     self._dirty_rows[dirty] = max(self._dirty_rows[dirty], num_in)
-            parts = [region[p * R : p * R + c] for p, c in enumerate(recv_counts)]
-            if not num_in:
-                continue
             # Pinned host -> GPU, asynchronous like a kernel.
-            row = 0
-            for part in parts:
-                gather[row : row + part.shape[0]].copy_(part, non_blocking=True)
-                row += part.shape[0]
+            _gather_shares(
+                self._shares[key][slot], recv_counts, gather, self._stagings[key][slot]
+            )
         self._gathered[(slot, kind)] = self._stream_done()
 
     def dispatch(
@@ -1083,23 +1196,24 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
             info = [got[p] for p in range(self.world_size)]
             self.set_recv_counts(plan, [count for count, _ in info])
             assert plan.num_recv is not None
-            R = self.max_tokens_per_rank
             rows = self._slot_rows(slot)
-            peers = [
-                (p, count, size)
+            # This rank's own rows do not come through its region.
+            peer_rows = [
+                count if p != self.rank else 0 for p, (count, _) in enumerate(info)
+            ]
+            peer_bytes = [
+                size if p != self.rank and count else 0
                 for p, (count, size) in enumerate(info)
-                if p != self.rank and count
             ]
             # Bytes: each peer's rows at the head of its share, at their sizes.
-            region = self._regions[pending.keys[0]][rows]
-            gather = self._gathers[pending.keys[0]][rows].view(-1)
-            offset = 0
-            for p, _, size in peers:
-                share = region[p * R : (p + 1) * R].view(-1)[:size]
-                gather[offset : offset + size].copy_(share, non_blocking=True)
-                offset += size
+            key = pending.keys[0]
+            _gather_shares(
+                self._flat_shares[key][slot],
+                peer_bytes,
+                self._gathers[key][rows].view(-1),
+                self._flat_stagings[key][slot],
+            )
             for key in pending.keys[1:]:
-                region = self._regions[key][rows]
                 gather = self._gathers[key][rows]
                 # The rows past num_recv may still hold ids of an earlier
                 # dispatch (see mask_rows_past).
@@ -1108,12 +1222,12 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
                     self._dirty_rows[dirty] = max(
                         self._dirty_rows[dirty], plan.num_recv
                     )
-                row = 0
-                for p, count, _ in peers:
-                    gather[row : row + count].copy_(
-                        region[p * R : p * R + count], non_blocking=True
-                    )
-                    row += count
+                _gather_shares(
+                    self._shares[key][slot],
+                    peer_rows,
+                    gather,
+                    self._stagings[key][slot],
+                )
         return info
 
     def delta_combine_send(
@@ -1213,14 +1327,18 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
             gather = self._gathers[pending.keys[0]][rows]
             size = pending.row_bytes
             if size:
-                flat, offset = gather.view(-1), 0
-                for p, count in enumerate(counts):
-                    if count and p != self.rank:
-                        share = region[p * R : (p + 1) * R].view(-1)[: count * size]
-                        flat[offset : offset + count * size].copy_(
-                            share, non_blocking=True
-                        )
-                        offset += count * size
+                key = pending.keys[0]
+                flat = gather.view(-1)
+                peer_bytes = [
+                    count * size if p != self.rank else 0
+                    for p, count in enumerate(counts)
+                ]
+                offset = _gather_shares(
+                    self._flat_shares[key][slot],
+                    peer_bytes,
+                    flat,
+                    self._flat_stagings[key][slot],
+                )
                 return flat[:offset]
             row = 0
             for p, count in enumerate(counts):

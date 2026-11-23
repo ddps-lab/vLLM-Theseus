@@ -738,6 +738,145 @@ def test_write_order_settings_keep_outputs(
     assert bool(staged) == (defer and not send)
 
 
+@pytest.mark.parametrize(
+    "mode,combine",
+    [
+        ("off", None),
+        ("delta_fp32", None),
+        ({"mode": "delta_nvfp4", "first": "nvfp4"}, {"mode": "nvfp4", "ef": True}),
+    ],
+)
+@pytest.mark.parametrize("ubatches", [1, 2])
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_host_gather_keeps_outputs(monkeypatch, world, ubatches, mode, combine):
+    """VLLM_P2P_NIXL_HOST_GATHER (small shares joined in a host block, one
+    copy) gives the same expert inputs, outputs and states as one copy per
+    share, and the join is taken."""
+    from vllm.distributed.device_communicators import p2p_nixl_all2all as nixl_mod
+
+    gen = torch.Generator().manual_seed(900 + world)
+    norm = FusedAddNorm(
+        (1 + 0.1 * torch.randn(HIDDEN, generator=gen)).to(torch.bfloat16)
+    )
+    coef = 0.2 * torch.randn(NUM_EXPERTS, generator=gen)
+    forwards = make_forwards(world, ubatches, norm, gen)
+    args = (monkeypatch, world, ubatches, False, forwards, coef, mode, 1.0, norm)
+    monkeypatch.setattr(nixl_mod, "_HOST_GATHER", False)
+    base, base_states = run(*args, combine=combine)
+
+    monkeypatch.setattr(nixl_mod, "_HOST_GATHER", True)
+    joins = []
+    free = nixl_mod._HostStaging.free
+    # free() is asked only once the sizes have passed, right before a join.
+    monkeypatch.setattr(
+        nixl_mod._HostStaging, "free", lambda self: joins.append(1) or free(self)
+    )
+    got, got_states = run(*args, combine=combine)
+    for key, plain in base.items():
+        for name in ("x", "ids", "weights", "out"):
+            assert torch.equal(got[key][name], plain[name]), (key, name)
+        assert got[key]["recv_counts"] == plain["recv_counts"]
+    for key, per_rank in base_states.items():
+        for a, b in zip(per_rank, got_states[key], strict=True):
+            if a is None:
+                assert b is None
+                continue
+            for side in (0, 1):
+                for u in a[side]:
+                    assert torch.equal(a[side][u], b[side][u]), (key, side, u)
+    # A join takes more than three shares: four ranks have them only without
+    # delta dispatch (there a rank's own rows do not come through its region).
+    assert bool(joins) == (world > 4 or (world == 4 and mode == "off"))
+
+
+@pytest.mark.parametrize("ranks", [1, 3, 4, 8])
+@pytest.mark.parametrize("flat", [False, True])
+def test_gather_shares_joined_equal_direct(ranks, flat):
+    """``_gather_shares`` with a host block gives the bytes of the one by one
+    copies for any sizes (empty shares included), touches nothing past them,
+    leaves a block in use alone and joins only what is under the limit."""
+    from vllm.distributed.device_communicators import p2p_nixl_all2all as nixl_mod
+
+    rows, width, mark = 32, 6, 77
+    gen = torch.Generator().manual_seed(ranks)
+    region = torch.randint(1, 60, (ranks * rows, width), generator=gen).to(torch.int32)
+    shares = [region[p * rows :][:rows] for p in range(ranks)]
+    if flat:
+        shares = [share.view(-1) for share in shares]
+    staging = nixl_mod._host_staging(shares[0], ranks, pin=False)
+    assert (staging is None) == (ranks <= nixl_mod._HOST_GATHER_JOIN_COPIES)
+    limit = shares[0].shape[0]
+    for trial in range(30):
+        sizes = [int(n) for n in torch.randint(0, limit + 1, (ranks,), generator=gen)]
+        if trial % 3 == 0:
+            sizes[trial % ranks] = 0
+        if trial == 0:
+            sizes = [0] * ranks
+        want = [share[:n] for share, n in zip(shares, sizes, strict=True) if n]
+        outs = []
+        for use in (None, staging):
+            out = torch.full((ranks * limit, *shares[0].shape[1:]), mark).to(
+                torch.int32
+            )
+            total = nixl_mod._gather_shares(shares, sizes, out, use)
+            assert total == sum(sizes)
+            if total:
+                assert torch.equal(out[:total], torch.cat(want))
+            assert bool((out[total:] == mark).all())
+            outs.append(out)
+        assert torch.equal(outs[0], outs[1])
+    if staging is None:
+        return
+
+    class Pending:
+        def query(self):
+            return False
+
+    sizes = [2] * ranks
+    want = torch.cat([share[:2] for share in shares])
+    out = torch.empty((ranks * limit, *shares[0].shape[1:]), dtype=torch.int32)
+    staging.block.fill_(mark)
+    nixl_mod._gather_shares(shares, sizes, out, staging)
+    assert torch.equal(staging.block[: 2 * ranks], want)
+    staging.block.fill_(mark)
+    staging.copied = Pending()
+    nixl_mod._gather_shares(shares, sizes, out, staging)
+    assert bool((staging.block == mark).all())
+    assert torch.equal(out[: 2 * ranks], want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("ranks", [4, 8])
+def test_gather_shares_joined_on_cuda(ranks):
+    """Pinned shares and block, the copies on a CUDA stream: the bytes of the
+    direct copies over repeated use of one block, whose copy event frees it."""
+    from vllm.distributed.device_communicators import p2p_nixl_all2all as nixl_mod
+
+    rows, device = 32, torch.device("cuda")
+    gen = torch.Generator().manual_seed(40 + ranks)
+    for width, flat in ((6, False), (4, True)):
+        region = torch.randint(1, 60, (ranks * rows, width), generator=gen)
+        region = region.to(torch.uint8 if flat else torch.int32).pin_memory()
+        shares = [region[p * rows :][:rows] for p in range(ranks)]
+        if flat:
+            shares = [share.view(-1) for share in shares]
+        staging = nixl_mod._host_staging(shares[0], ranks, pin=True)
+        assert staging is not None and staging.block.is_pinned()
+        limit = shares[0].shape[0]
+        for _ in range(50):
+            sizes = [int(n) for n in torch.randint(0, 21, (ranks,), generator=gen)]
+            out = torch.zeros(
+                (ranks * limit, *shares[0].shape[1:]), dtype=region.dtype, device=device
+            )
+            total = nixl_mod._gather_shares(shares, sizes, out, staging)
+            parts = [share[:n] for share, n in zip(shares, sizes, strict=True) if n]
+            if parts:
+                assert torch.equal(out[:total].cpu(), torch.cat(parts))
+        assert staging.copied is not None
+        torch.cuda.synchronize()
+        assert staging.free()
+
+
 def test_send_thread_errors_reach_the_waits(monkeypatch):
     """A post that fails on the send thread surfaces in the next host wait."""
     from vllm.distributed.device_communicators import p2p_nixl_all2all as nixl_mod
