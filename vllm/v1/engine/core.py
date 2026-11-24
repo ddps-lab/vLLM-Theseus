@@ -1868,6 +1868,18 @@ class DPEngineCoreProc(EngineCoreProc):
         self.current_wave = 0
         self.last_counts = (0, 0)
 
+        # [theseus prefill balance] VLLM_DP_PREFILL_WAIT=N: a rank that could
+        # run prompt tokens defers them while another DP rank cannot, for up
+        # to N steps in a row (the context wait of TensorRT-LLM's attention-DP
+        # balance, evaluated with N=50). The ranks exchange whether they can
+        # run prompt tokens once per engine loop, next to the finished-state
+        # sync; a step uses the previous exchange. Unset or 0: off.
+        self.prefill_wait_steps = int(os.environ.get("VLLM_DP_PREFILL_WAIT", "0"))
+        self.prefill_all_ready = True
+        self.prefill_waited = 0
+        if self.prefill_wait_steps > 0:
+            logger.info("DP prefill wait: up to %d steps", self.prefill_wait_steps)
+
         # Two-phase pause protocol state. When pending_pause is True, the
         # engine keeps stepping (dummy batches) while waiting for all DP
         # ranks to also set pending_pause. Once all ranks agree via
@@ -2013,6 +2025,15 @@ class DPEngineCoreProc(EngineCoreProc):
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
     def _should_throttle_prefills(self) -> bool:
+        if self.prefill_wait_steps > 0:
+            # [theseus prefill balance] See VLLM_DP_PREFILL_WAIT.
+            wait = (
+                not self.prefill_all_ready
+                and self.prefill_waited < self.prefill_wait_steps
+                and self.scheduler.prefill_ready()
+            )
+            self.scheduler.dp_prefill_wait = wait
+            self.prefill_waited = self.prefill_waited + 1 if wait else 0
         # Throttle new prefills to cadence-aligned steps for DP balancing.
         # step_counter is identical across DP ranks. On a fresh wave the
         # counter is 0, so prefills are admitted immediately after idle.
@@ -2020,6 +2041,18 @@ class DPEngineCoreProc(EngineCoreProc):
             self.prefill_schedule_interval > 1
             and self.step_counter % self.prefill_schedule_interval != 0
         )
+
+    def _sync_prefill_ready(self) -> None:
+        """[theseus prefill balance] Whether every DP rank can run prompt
+        tokens in its next step (one CPU all-reduce on the DP group)."""
+        import torch
+        import torch.distributed as dist
+
+        ready = torch.tensor(
+            [int(self.scheduler.prefill_ready())], dtype=torch.int32, device="cpu"
+        )
+        dist.all_reduce(ready, group=self.dp_group)
+        self.prefill_all_ready = int(ready.item()) == self.dp_group.size()
 
     def run_busy_loop(self):
         """Core busy loop of the EngineCore for data parallel case."""
@@ -2087,6 +2120,10 @@ class DPEngineCoreProc(EngineCoreProc):
         raise SystemExit
 
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
+        if self.prefill_wait_steps > 0:
+            # [theseus prefill balance] Every loop, on every rank, like the
+            # step counter below.
+            self._sync_prefill_ready()
         # Optimization - only perform finish-sync all-reduce every 32 steps.
         self.step_counter += 1
         if self.step_counter % 32 != 0:

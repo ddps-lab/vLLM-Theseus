@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import math
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -31,6 +33,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -65,6 +68,19 @@ from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputM
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+# [theseus prefill balance] VLLM_PREFILL_THROTTLE=1: per step, schedule at most
+# P prompt tokens, P = max(min(WP / T, MaxP * (F - K) / (1 - K)), MinP), where WP
+# is the prompt tokens still to compute (waiting requests and the rest of
+# partially prefilled ones) and F the free fraction of the KV cache blocks; no
+# new request is admitted while F < K. The rule of the gLLM token throttling
+# (arXiv 2504.14775, evaluated with T=8, MaxP=2048, MinP=32, K=0.05). MaxP 0
+# means the step token budget. Decode tokens are not limited. Unset or 0: off.
+_PREFILL_THROTTLE = os.environ.get("VLLM_PREFILL_THROTTLE", "0") == "1"
+_THROTTLE_T = float(os.environ.get("VLLM_PREFILL_THROTTLE_T", "8"))
+_THROTTLE_MIN = int(os.environ.get("VLLM_PREFILL_THROTTLE_MIN", "32"))
+_THROTTLE_MAX = int(os.environ.get("VLLM_PREFILL_THROTTLE_MAX", "0"))
+_THROTTLE_KV = float(os.environ.get("VLLM_PREFILL_THROTTLE_KV_THRESH", "0.05"))
 
 
 class Scheduler(SchedulerInterface):
@@ -295,6 +311,18 @@ class Scheduler(SchedulerInterface):
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
         self.prefill_capacity_bound = False
+        # [theseus prefill balance] Set by the DP engine core before each
+        # schedule (VLLM_DP_PREFILL_WAIT): defer this step's prompt tokens
+        # until every DP rank can run prompt tokens too.
+        self.dp_prefill_wait = False
+        if _PREFILL_THROTTLE:
+            logger.info(
+                "Prefill throttle: T=%s MinP=%d MaxP=%d KV_thresh=%s",
+                _THROTTLE_T,
+                _THROTTLE_MIN,
+                _THROTTLE_MAX or self.max_num_scheduled_tokens,
+                _THROTTLE_KV,
+            )
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -465,6 +493,14 @@ class Scheduler(SchedulerInterface):
         defer_prefills = (
             throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
+        # [theseus prefill balance] DP prefill wait (set by the engine core).
+        defer_prefills = defer_prefills or self.dp_prefill_wait
+        # [theseus prefill balance] Prompt tokens left for this step
+        # (VLLM_PREFILL_THROTTLE); None: not limited.
+        prefill_left: int | None = None
+        admit_new = True
+        if _PREFILL_THROTTLE:
+            prefill_left, admit_new = self.prefill_token_cap(token_budget)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -507,6 +543,12 @@ class Scheduler(SchedulerInterface):
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(num_new_tokens, token_budget)
+            if prefill_left is not None and request.is_prefill_chunk:
+                # [theseus prefill balance] Prompt token cap of this step.
+                num_new_tokens = min(num_new_tokens, prefill_left)
+                if num_new_tokens <= 0:
+                    req_index += 1
+                    continue
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -613,6 +655,8 @@ class Scheduler(SchedulerInterface):
             # Schedule the request.
             scheduled_running_reqs.append(request)
             prefill_scheduled |= request.is_prefill_chunk
+            if prefill_left is not None and request.is_prefill_chunk:
+                prefill_left -= num_new_tokens
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
@@ -873,6 +917,12 @@ class Scheduler(SchedulerInterface):
                         break
 
                     num_new_tokens = min(num_new_tokens, token_budget)
+                    if prefill_left is not None:
+                        # [theseus prefill balance] Prompt token cap of this
+                        # step; no new request while the KV cache is short.
+                        if not admit_new or prefill_left <= 0:
+                            break
+                        num_new_tokens = min(num_new_tokens, prefill_left)
                     assert num_new_tokens > 0
 
                     # Schedule encoder inputs.
@@ -1027,6 +1077,8 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
+                if prefill_left is not None:
+                    prefill_left -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 if pad_spec_decode:
@@ -1958,6 +2010,57 @@ class Scheduler(SchedulerInterface):
             eco.scheduler_stats = stats
 
         return engine_core_outputs
+
+    # [theseus prefill balance] ------------------------------------------------
+    def _kv_free_fraction(self) -> float:
+        pool = self.kv_cache_manager.block_pool
+        total = max(pool.num_gpu_blocks - 1, 1)
+        return pool.get_num_free_blocks() / total
+
+    def pending_prefill_tokens(self) -> int:
+        """Prompt tokens still to compute: the rest of partially prefilled
+        running requests and the waiting (not blocked) requests."""
+        pending = sum(
+            r.num_tokens + r.num_output_placeholders - r.num_computed_tokens
+            for r in self.running
+            if r.is_prefill_chunk
+        )
+        for queue in (self.waiting, self.skipped_waiting):
+            for r in queue:
+                if not self._is_blocked_waiting_status(r.status):
+                    pending += r.num_tokens - r.num_computed_tokens
+        return pending
+
+    def prefill_token_cap(self, token_budget: int) -> tuple[int, bool]:
+        """VLLM_PREFILL_THROTTLE: the prompt tokens this step may run, and
+        whether a new request may be admitted (see the setting)."""
+        max_p = _THROTTLE_MAX or token_budget
+        free = self._kv_free_fraction()
+        kv_term = max_p * (free - _THROTTLE_KV) / (1.0 - _THROTTLE_KV)
+        cap = max(
+            min(self.pending_prefill_tokens() / _THROTTLE_T, kv_term), _THROTTLE_MIN
+        )
+        return math.ceil(cap), free >= _THROTTLE_KV
+
+    def prefill_ready(self) -> bool:
+        """Whether this rank can run prompt tokens in its next step: a
+        partially prefilled request, or a waiting request that fits."""
+        if any(r.is_prefill_chunk for r in self.running):
+            return True
+        if len(self.running) >= self.max_num_running_reqs:
+            return False
+        if _PREFILL_THROTTLE and self._kv_free_fraction() < _THROTTLE_KV:
+            return False
+        for queue in (self.skipped_waiting, self.waiting):
+            for r in queue:
+                if self._is_blocked_waiting_status(r.status):
+                    continue
+                need = r.num_tokens - r.num_computed_tokens
+                if not self.scheduler_reserve_full_isl:
+                    need = min(need, self.max_num_scheduled_tokens)
+                free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+                return cdiv(need, self.block_size) <= free
+        return False
 
     @staticmethod
     def _is_blocked_waiting_status(status: RequestStatus) -> bool:
