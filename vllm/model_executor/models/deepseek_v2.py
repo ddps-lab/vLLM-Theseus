@@ -1179,6 +1179,10 @@ class DeepseekV2MLAAttention(nn.Module):
 
 
 class DeepseekV2DecoderLayer(nn.Module):
+    # [theseus p2p_delta] default for subclasses that build their own modules
+    # without running this __init__ (the AFD plugin's decoder layer)
+    p2p_delta = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
