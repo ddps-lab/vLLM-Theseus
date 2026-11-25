@@ -160,6 +160,31 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             for rank in plan.all_source_ranks
         ]
 
+        pp_slices = self._pp_region_slices.get(engine_id)
+        if pp_slices:
+            # PP-sharded producer: one READ per PP rank, each into the local
+            # regions of the layers that rank holds. Every PP rank gets its
+            # own completion notification, so it frees the blocks it holds.
+            local_xfer_side_handle = self.src_xfer_handles_by_block_size[
+                remote_info.remote_block_size
+            ]
+            for pp_rank, (region_start, num_regions) in sorted(pp_slices.items()):
+                for spec in read_specs:
+                    self._read_blocks(
+                        read_spec=spec,
+                        request_id=req_id,
+                        dst_engine_id=engine_id,
+                        remote_request_id=meta.remote.request_id,
+                        local_xfer_side_handle=local_xfer_side_handle,
+                        remote_xfer_side_handle=self._pp_dst_xfer_side_handles[
+                            engine_id
+                        ][(pp_rank, spec.remote_rank)],
+                        remote_pp_rank=pp_rank,
+                        region_start=region_start,
+                        num_regions=num_regions,
+                    )
+            return
+
         # D may have to perform multiple reads from different remote ranks.
         # MLA opt: when P TP > D TP, only a single read is executed for
         # the first remote rank (cache is duplicated)..
@@ -220,10 +245,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         remote_request_id: str,
         local_xfer_side_handle: int,
         remote_xfer_side_handle: int,
+        remote_pp_rank: int = 0,
+        region_start: int = 0,
+        num_regions: int | None = None,
     ):
         """
         Post a READ point-to-point xfer request from a single local worker to
         a single remote worker.
+
+        For one rank of a PP-sharded producer, ``num_regions`` is the number of
+        regions that rank holds and ``region_start`` their first local region.
         """
         assert self.transfer_topo is not None
         remote_rank = read_spec.remote_rank
@@ -276,7 +307,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # just notify P worker that we have the blocks we need.
         if len(local_block_ids) == 0:
             # A full prefix cache hit is indicated with an empty list.
-            agent_name = self._remote_agents[dst_engine_id][(0, remote_rank)]
+            agent_name = self._remote_agents[dst_engine_id][
+                (remote_pp_rank, remote_rank)
+            ]
             try:
                 self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
             except Exception as e:
@@ -313,12 +346,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             dst_num_blocks=self.dst_num_blocks[dst_engine_id],
             block_size_ratio=None,
             physical_blocks_per_logical=remote_info.remote_physical_blocks_per_logical,
+            num_regions=num_regions,
         )
         local_block_descs_ids = self._compute_desc_ids(
             block_ids=local_block_ids,
             dst_num_blocks=self.dst_num_blocks[self.engine_id],
             block_size_ratio=block_size_ratio,
             physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
+            region_start=region_start,
+            num_regions=num_regions,
         )
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
