@@ -9,6 +9,7 @@ import numpy as np
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
+    kv_readlog,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
@@ -361,6 +362,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         # Prepare transfer with Nixl.
         handle = None
+        post_start_ns = time.monotonic_ns()
         try:
             handle = self.nixl_wrapper.make_prepped_xfer(
                 "READ",
@@ -373,6 +375,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
             # Begin async xfer.
             self.nixl_wrapper.transfer(handle)
+            if (log := kv_readlog()) is not None:
+                log.posted(
+                    handle,
+                    len(local_block_descs_ids),
+                    time.monotonic_ns() - post_start_ns,
+                    remote_pp_rank,
+                )
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)

@@ -6,6 +6,7 @@ import itertools
 import logging
 import os
 import queue
+import struct
 import threading
 import time
 import uuid
@@ -83,6 +84,47 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
+
+# VLLM_NIXL_KV_READLOG=<path prefix>: the pull consumer appends one record per
+# posted READ and one per READ seen complete to <prefix>.<pid>.bin, as six
+# little-endian int64: kind, wall-clock ns, READ number, a, b, c.
+#   kind 0 (posted):   a = descriptors, b = ns spent posting, c = producer PP rank
+#   kind 1 (complete): a = bytes, b = transfer us, c = post us (NIXL telemetry);
+#                      the time is when get_finished saw it, at the end of a step
+#   kind 2 (failed)
+_KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
+
+
+class _KvReadLog:
+    def __init__(self, prefix: str) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        self._fd = os.open(f"{prefix}.{os.getpid()}.bin", flags, 0o644)
+        self._numbers: dict[int, int] = {}
+        self._next = 0
+
+    def posted(self, handle: int, descs: int, post_ns: int, pp_rank: int) -> None:
+        number = self._numbers[handle] = self._next
+        self._next += 1
+        self._write(0, number, descs, post_ns, pp_rank)
+
+    def finished(self, kind: int, handle: int | None, a: int, b: int, c: int) -> None:
+        number = self._numbers.pop(handle, -1) if handle is not None else -1
+        self._write(kind, number, a, b, c)
+
+    def _write(self, kind: int, number: int, a: int, b: int, c: int) -> None:
+        os.write(
+            self._fd, struct.pack("<qqqqqq", kind, time.time_ns(), number, a, b, c)
+        )
+
+
+_kv_readlog: _KvReadLog | None = None
+
+
+def kv_readlog() -> _KvReadLog | None:
+    global _kv_readlog
+    if _KV_READLOG_PATH and _kv_readlog is None:
+        _kv_readlog = _KvReadLog(_KV_READLOG_PATH)
+    return _kv_readlog
 
 
 class NixlBaseConnectorWorker:
@@ -2208,6 +2250,14 @@ class NixlBaseConnectorWorker:
                         # Get telemetry from NIXL
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
                         self.xfer_stats.record_transfer(res)
+                        if (log := kv_readlog()) is not None:
+                            log.finished(
+                                1,
+                                handle,
+                                res.totalBytes,
+                                res.xferDuration,
+                                res.postDuration,
+                            )
                         self.nixl_wrapper.release_xfer_handle(handle)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
@@ -2219,6 +2269,8 @@ class NixlBaseConnectorWorker:
                             req_id=req_id,
                             xfer_state=xfer_state,
                         )
+                        if (log := kv_readlog()) is not None:
+                            log.finished(2, handle, 0, 0, 0)
                         self._handle_failed_transfer(req_id, handle)
                 except Exception as e:
                     self._log_failure(
