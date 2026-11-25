@@ -97,6 +97,7 @@ import contextlib
 import logging
 import os
 import queue
+import struct
 import threading
 import time
 from collections import deque
@@ -132,6 +133,47 @@ NIXL_MEM_TYPE = "DRAM"
 # and posted from the polling loops once that one is seen complete. Unset or
 # 0: every WRITE is posted at once.
 _SERIAL_WRITES = os.environ.get("VLLM_P2P_NIXL_SERIAL_WRITES", "0") == "1"
+
+# VLLM_P2P_NIXL_WAITLOG=<path prefix>: every _wait_until call appends (start, duration,
+# kind) to <prefix>.<pid>.bin as three little-endian int64 (wall-clock ns, ns,
+# index into <prefix>.<pid>.kinds), one os.write per wait. It gives the time
+# spent waiting on the peers for every step without a profiler.
+_WAITLOG_PATH = os.environ.get("VLLM_P2P_NIXL_WAITLOG", "")
+
+
+class _WaitLog:
+    def __init__(self, prefix: str) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        self._fd = os.open(f"{prefix}.{os.getpid()}.bin", flags, 0o644)
+        self._kinds_fd = os.open(f"{prefix}.{os.getpid()}.kinds", flags, 0o644)
+        self._kinds: dict[str, int] = {}
+        self._lock = threading.Lock()
+        self._offset = time.time_ns() - time.monotonic_ns()
+
+    def add(self, start_ns: int, what: str) -> None:
+        duration = time.monotonic_ns() - start_ns
+        name = what.split(" ", 1)[0]
+        kind = self._kinds.get(name)
+        if kind is None:
+            with self._lock:
+                kind = self._kinds.get(name)
+                if kind is None:
+                    kind = self._kinds[name] = len(self._kinds)
+                    os.write(self._kinds_fd, f"{kind}\t{name}\n".encode())
+        os.write(
+            self._fd, struct.pack("<qqq", start_ns + self._offset, duration, kind)
+        )
+
+
+_waitlog: _WaitLog | None = None
+
+
+def _waitlog_add(start_ns: int, what: str) -> None:
+    global _waitlog
+    if _waitlog is None:
+        _waitlog = _WaitLog(_WAITLOG_PATH)
+    _waitlog.add(start_ns, what)
+
 # VLLM_P2P_NIXL_DEFER_COMBINE (default 1): post the combine WRITEs from the
 # polling loops once the partial sums are staged (see the module docstring);
 # 0: wait for them and post in combine_send.
@@ -704,6 +746,7 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
     def _wait_until(self, done: Callable[[], bool], what: str) -> None:
         """Poll ``done`` (servicing the WRITEs meanwhile) until it holds."""
         deadline = time.monotonic() + TRANSFER_TIMEOUT_S
+        start_ns = time.monotonic_ns() if _WAITLOG_PATH else 0
         while True:
             self._service_writes()
             finished = done()
@@ -714,6 +757,8 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
                     self._send_error
                 )
             if finished:
+                if _WAITLOG_PATH:
+                    _waitlog_add(start_ns, what)
                 return
             if self._sending:
                 # Let a send thread job take the GIL (see the setting).
