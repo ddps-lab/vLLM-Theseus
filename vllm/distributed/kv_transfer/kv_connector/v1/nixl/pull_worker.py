@@ -3,10 +3,11 @@
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_pacer
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     kv_readlog,
@@ -31,6 +32,54 @@ logger = init_logger(__name__)
 _KV_BLOCKS_EXPIRY_SAFETY_MARGIN = 5.0
 
 
+class _PacedRead:
+    """A READ handed to the pacer, posted a run of descriptors at a time.
+
+    The producer frees the blocks on the READ's notification, so only the run
+    that completes it carries one.
+    """
+
+    def __init__(
+        self,
+        worker: "NixlPullConnectorWorker",
+        request_id: str,
+        nbytes: np.ndarray,
+        notif_id: bytes,
+        post_args: dict[str, Any],
+    ) -> None:
+        self.request_id = request_id
+        self._worker = worker
+        self._ends = np.cumsum(nbytes, dtype=np.int64)
+        self._next = 0
+        self._notif_id = notif_id
+        self._post_args = post_args
+        self.total_bytes = int(self._ends[-1]) if len(nbytes) else 0
+        self.remaining_bytes = self.total_bytes
+
+    def post(self, max_bytes: int) -> tuple[Any | None, int]:
+        start = self._next
+        done = int(self._ends[start - 1]) if start else 0
+        end = int(np.searchsorted(self._ends, done + max_bytes, side="right"))
+        if end <= start:
+            return None, 0
+        args = self._post_args
+        handle = self._worker._post_read(
+            self.request_id,
+            local_block_descs_ids=args["local_ids"][start:end],
+            remote_block_descs_ids=args["remote_ids"][start:end],
+            notif_id=self._notif_id if end == len(self._ends) else b"",
+            **args["fixed"],
+        )
+        if handle is None:
+            # The request was failed and dropped; nothing more to post.
+            self.remaining_bytes = 0
+            return None, 0
+        posted = int(self._ends[end - 1]) - done
+        self._next = end
+        self.remaining_bytes -= posted
+        return handle, posted
+
+
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
 
@@ -41,6 +90,71 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        # Paced pull (pull_pacer.py): off unless VLLM_NIXL_KV_PULL_PACE is set.
+        self._pacer: pull_pacer.PullPacer | None = None
+        if (pace := pull_pacer.PacerConfig.from_env()) is not None:
+            self._pacer = pull_pacer.PullPacer(pace, self._read_in_flight)
+            pull_pacer.set_active(self._pacer)
+            logger.info(
+                "Paced KV pull: policy=%s start=%.2f Gbps fixed=%d B ratio=%.3f/%d "
+                "margin=%.0f us wait_share=%.2f small=%d B late_steps=%d max_steps=%d",
+                pace.policy,
+                pace.rate * 8 / 1e9,
+                pace.fixed_bytes,
+                pace.ratio,
+                pace.every,
+                pace.margin_s * 1e6,
+                pace.wait_share,
+                pace.small_bytes,
+                pace.late_steps,
+                pace.max_steps,
+            )
+
+    def _read_in_flight(self, handle: Any) -> bool:
+        """For the pacer: asked until it answers no, once, for every piece."""
+        try:
+            state = self.nixl_wrapper.check_xfer_state(handle)
+            if state == "DONE" and self._pacer is not None:
+                res = self.nixl_wrapper.get_xfer_telemetry(handle)
+                self._pacer.note_done(res.totalBytes, res.xferDuration * 1e-6)
+            return state == "PROC"
+        except Exception:
+            # get_finished reports the failure when it checks the handle.
+            return False
+
+    def _has_pending_reads(self, req_id: str) -> bool:
+        return self._pacer is not None and self._pacer.pending(req_id)
+
+    def _kv_step_end(self) -> None:
+        pacer = self._pacer
+        if pacer is None:
+            return
+        before = pacer.pieces
+        waiting = pacer.waiting_bytes
+        pacer.on_step_end()
+        if (waiting or pacer.pieces != before) and (log := kv_readlog()) is not None:
+            log.note(4, pacer.pieces, pacer.posted_bytes, pacer.waiting_bytes)
+            log.note(5, int(pacer.rate), pacer.late, pacer.flushes)
+
+    def _handle_failed_transfer(self, req_id: str, handle: int | None):
+        if self._pacer is not None:
+            self._pacer.drop(req_id)
+        super()._handle_failed_transfer(req_id, handle)
+
+    def shutdown(self):
+        if getattr(self, "_pacer", None) is not None:
+            self._pacer.clear()
+            pull_pacer.set_active(None)
+        super().shutdown()
+
+    def _desc_nbytes(self, desc_ids: np.ndarray, block_size_ratio: float) -> np.ndarray:
+        """Bytes behind each local descriptor (the block length of its region)."""
+        lens = np.asarray(self.block_len_per_layer, dtype=np.int64)
+        if len(lens) == 0:
+            return np.full(len(desc_ids), 1 << 15, dtype=np.int64)
+        num_blocks = max(int(self.dst_num_blocks[self.engine_id] * block_size_ratio), 1)
+        regions = np.minimum(np.asarray(desc_ids) // num_blocks, len(lens) - 1)
+        return lens[regions] // max(int(block_size_ratio), 1)
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """
@@ -102,6 +216,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Send heartbeats to P-side engines to keep KV blocks alive while
         # requests sit in the D scheduler WAITING queue.
         self._send_heartbeats(metadata)
+
+        if self._pacer is not None:
+            self._pacer.on_step_begin()
 
     def _is_turn2_read_expired(self, meta: ReqMeta) -> bool:
         """Whether D's cached blocks for this turn-2 readback have (nearly) expired."""
@@ -360,6 +477,51 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
 
+        fixed = dict(
+            dst_engine_id=dst_engine_id,
+            remote_rank=remote_rank,
+            local_xfer_side_handle=local_xfer_side_handle,
+            remote_xfer_side_handle=remote_xfer_side_handle,
+            remote_pp_rank=remote_pp_rank,
+        )
+        if self._pacer is not None:
+            # Listed for get_finished even before its first piece is posted.
+            self._recving_transfers.setdefault(request_id, [])
+            self._pacer.add(
+                _PacedRead(
+                    self,
+                    request_id,
+                    self._desc_nbytes(local_block_descs_ids, block_size_ratio),
+                    notif_id,
+                    dict(
+                        local_ids=local_block_descs_ids,
+                        remote_ids=remote_block_descs_ids,
+                        fixed=fixed,
+                    ),
+                )
+            )
+            return
+        self._post_read(
+            request_id,
+            local_block_descs_ids=local_block_descs_ids,
+            remote_block_descs_ids=remote_block_descs_ids,
+            notif_id=notif_id,
+            **fixed,
+        )
+
+    def _post_read(
+        self,
+        request_id: str,
+        dst_engine_id: str,
+        remote_rank: int,
+        local_xfer_side_handle: int,
+        local_block_descs_ids: np.ndarray,
+        remote_xfer_side_handle: int,
+        remote_block_descs_ids: np.ndarray,
+        notif_id: bytes,
+        remote_pp_rank: int = 0,
+    ) -> Any | None:
+        """Post one READ; returns its handle, or None if it could not be posted."""
         # Prepare transfer with Nixl.
         handle = None
         post_start_ns = time.monotonic_ns()
@@ -385,6 +547,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)
+            return handle
         except Exception as e:
             # mark all (logical) blocks for this request as invalid
             self._log_failure(
@@ -396,6 +559,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 remote_rank=remote_rank,
             )
             self._handle_failed_transfer(request_id, handle)
+            return None
 
     def _get_new_notifs(self) -> set[str]:
         """

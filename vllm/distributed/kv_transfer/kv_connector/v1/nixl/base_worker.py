@@ -92,6 +92,12 @@ logger = init_logger(__name__)
 #   kind 1 (complete): a = bytes, b = transfer us, c = post us (NIXL telemetry);
 #                      the time is when get_finished saw it, at the end of a step
 #   kind 2 (failed)
+# With the paced pull (pull_pacer.py) every posted piece is a READ of its own,
+# and the end of a step in which KV was waiting or posted adds, with READ
+# number -1:
+#   kind 4: a = pieces posted so far, b = bytes posted so far, c = bytes waiting
+#   kind 5: a = arrival rate in use (B/s), b = pieces found late so far,
+#           c = times everything waiting was posted at once
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 
@@ -110,6 +116,9 @@ class _KvReadLog:
     def finished(self, kind: int, handle: int | None, a: int, b: int, c: int) -> None:
         number = self._numbers.pop(handle, -1) if handle is not None else -1
         self._write(kind, number, a, b, c)
+
+    def note(self, kind: int, a: int, b: int, c: int) -> None:
+        self._write(kind, -1, a, b, c)
 
     def _write(self, kind: int, number: int, a: int, b: int, c: int) -> None:
         os.write(
@@ -2095,6 +2104,7 @@ class NixlBaseConnectorWorker:
         to track which workers are done.
         """
         assert self.transfer_topo is not None
+        self._kv_step_end()
         done_sending = self._get_new_notifs()
         done_recving = self._pop_done_transfers(self._recving_transfers)
 
@@ -2281,13 +2291,20 @@ class NixlBaseConnectorWorker:
                     )
                     self._handle_failed_transfer(req_id, handle)
 
-            if not in_progress:
+            if not in_progress and not self._has_pending_reads(req_id):
                 # Only report request as completed when all transfers are done.
                 done_req_ids.add(req_id)
                 del transfers[req_id]
             else:
                 transfers[req_id] = in_progress
         return done_req_ids
+
+    def _kv_step_end(self) -> None:
+        """Called once per step, before the finished transfers are collected."""
+
+    def _has_pending_reads(self, req_id: str) -> bool:
+        """Whether part of the request's KV is still to be posted (paced pull)."""
+        return False
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):
         """

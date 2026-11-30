@@ -1,0 +1,453 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""[theseus plan18] Paced pull: READ a request's KV in pieces placed where the
+decode engine cannot use its own inbound communication anyway.
+
+A pull consumer posts the whole KV of a request at once, at the start of a
+step. On a link shared with the engine's per-layer communication (the partial
+sums coming back to an AFD Attention rank), that fills the inbound link for
+the length of the transfer and every receive of the step queues behind it.
+
+With ``VLLM_NIXL_KV_PULL_PACE`` set, the worker hands its READs to a
+``PullPacer`` instead of posting them, and the communication code reports
+three moments of each of its receives:
+
+* ``on_inbound_gap(nbytes)``: it has just received the ``nbytes`` it was
+  waiting for and goes on to compute. Until that computation is over it will
+  not look at the next receive, so a receive that arrives meanwhile loses
+  nothing by queueing behind KV, as long as it is in by then. The pacer posts
+  one piece that fits: own computation time, plus the part of the wait that
+  has almost always been there (``WAIT_SHARE`` of its recent low value),
+  minus the time to take in the next receive (taken as ``nbytes``).
+* ``on_inbound_wait()``: the computation is over and it starts waiting for
+  the next receive. The time since ``on_inbound_gap`` is its own computation
+  time, the only thing the piece above is sized from.
+* ``on_inbound_poll()``: called while it waits. The pacer posts small pieces
+  one after another until the gap has taken its share (below), so the receive
+  it waits for is held up by one small piece at most.
+
+At most one piece is in flight, so KV never queues up on the link, and a
+piece that turns out too long delays one receive by less than its own length.
+
+The step gives two more places and a deadline:
+
+* The last receive of a step: nothing arrives until the first receive of the
+  next step, so the piece is sized for that window; ``on_step_begin`` does the
+  same with what is left of it for requests that have just come.
+* A request only joins at a step boundary, so its KV is spread evenly over
+  the receives left in the step rather than taken as fast as it fits; what
+  does not fit goes on in the next step. A request that has waited
+  ``late_steps`` steps takes its even share whether it fits or not: the
+  receives are held up a little each instead of the request waiting on.
+* ``on_step_end``: a step without receives has no communication to protect
+  (no forward, or an engine that does not report), so everything is posted. A
+  request that has waited ``max_steps`` steps is posted in full as well (a
+  bound for a deployment that left too little room, not the way it works).
+
+The rate at which KV arrives is measured from the finished pieces
+(``note_done``), starting from ``VLLM_NIXL_KV_PULL_PACE_GBPS``.
+
+Policies for comparison: ``fixed:<bytes>`` posts that many bytes at every
+receive; ``ratio:<fraction>[:<every>]`` posts that fraction of the request's
+KV at every ``<every>``-th receive (a fixed share per layer). Neither looks at
+the computation time or posts while waiting.
+"""
+
+import os
+import time
+from collections import deque
+from collections.abc import Callable
+from typing import Any, Protocol
+
+
+class PendingRead(Protocol):
+    """One READ of a request that is not fully posted yet."""
+
+    request_id: str
+    total_bytes: int
+    remaining_bytes: int
+
+    def post(self, max_bytes: int) -> tuple[Any | None, int]:
+        """Post up to ``max_bytes``; returns (handle in flight, bytes posted)."""
+        ...
+
+
+def _env_float(name: str, default: float) -> float:
+    return float(os.environ.get(name, default))
+
+
+class PacerConfig:
+    """``VLLM_NIXL_KV_PULL_PACE`` and its companions.
+
+    * ``VLLM_NIXL_KV_PULL_PACE``: unset (off), ``gap``, ``fixed:<bytes>`` or
+      ``ratio:<fraction>[:<every>]``.
+    * ``VLLM_NIXL_KV_PULL_PACE_GBPS`` (1.0): inbound rate assumed until pieces
+      have been measured.
+    * ``VLLM_NIXL_KV_PULL_PACE_MARGIN_US`` (200): left free at the end of the
+      computation, besides the next receive.
+    * ``VLLM_NIXL_KV_PULL_PACE_WAIT_SHARE`` (1.0): how much of the low value
+      of the recent waits the piece posted at a receive may use (0: only the
+      computation time).
+    * ``VLLM_NIXL_KV_PULL_PACE_SMALL_KB`` (96): size of the pieces posted while
+      waiting (0: none).
+    * ``VLLM_NIXL_KV_PULL_PACE_LATE_STEPS`` (2): steps after which a request
+      takes its even share regardless of the room.
+    * ``VLLM_NIXL_KV_PULL_PACE_MAX_STEPS`` (8): steps a request may wait.
+    """
+
+    def __init__(
+        self,
+        policy: str = "gap",
+        link_gbps: float = 1.0,
+        fixed_bytes: int = 0,
+        ratio: float = 0.0,
+        every: int = 1,
+        margin_s: float = 200e-6,
+        wait_share: float = 1.0,
+        small_bytes: int = 96 * 1024,
+        late_steps: int = 2,
+        max_steps: int = 8,
+    ) -> None:
+        if policy not in ("gap", "fixed", "ratio"):
+            raise ValueError(f"unknown pull pace policy {policy!r}")
+        if policy == "fixed" and fixed_bytes <= 0:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE=fixed:<bytes> needs bytes > 0")
+        if policy == "ratio" and not 0 < ratio <= 1:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE=ratio:<fraction> needs 0 < f <= 1")
+        if link_gbps <= 0:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_GBPS must be positive")
+        self.policy = policy
+        self.rate = link_gbps * 1e9 / 8
+        self.fixed_bytes = fixed_bytes
+        self.ratio = ratio
+        self.every = max(every, 1)
+        self.margin_s = margin_s
+        self.wait_share = wait_share
+        self.small_bytes = small_bytes
+        self.late_steps = late_steps
+        self.max_steps = max_steps
+
+    @classmethod
+    def from_env(cls) -> "PacerConfig | None":
+        spec = os.environ.get("VLLM_NIXL_KV_PULL_PACE", "")
+        if not spec or spec == "0":
+            return None
+        policy, *args = spec.split(":")
+        prefix = "VLLM_NIXL_KV_PULL_PACE_"
+        return cls(
+            policy=policy,
+            link_gbps=_env_float(prefix + "GBPS", 1.0),
+            fixed_bytes=int(args[0]) if policy == "fixed" and args else 0,
+            ratio=float(args[0]) if policy == "ratio" and args else 0.0,
+            every=int(args[1]) if policy == "ratio" and len(args) > 1 else 1,
+            margin_s=_env_float(prefix + "MARGIN_US", 200) * 1e-6,
+            wait_share=_env_float(prefix + "WAIT_SHARE", 1.0),
+            small_bytes=int(_env_float(prefix + "SMALL_KB", 96) * 1024),
+            late_steps=int(_env_float(prefix + "LATE_STEPS", 2)),
+            max_steps=int(_env_float(prefix + "MAX_STEPS", 8)),
+        )
+
+
+# A finished piece of at least this size is a sample of the arrival rate.
+_RATE_MIN_BYTES = 256 * 1024
+# Seconds between two looks at the piece in flight while waiting.
+_POLL_EVERY_S = 50e-6
+
+
+class PullPacer:
+    """Posts the READs it is given piece by piece (see the module docstring).
+
+    Args:
+        config: Policy and limits.
+        in_flight: Whether a handle returned by ``PendingRead.post`` is still
+            being transferred.
+        clock: Monotonic seconds (replaced in tests).
+    """
+
+    def __init__(
+        self,
+        config: PacerConfig,
+        in_flight: Callable[[Any], bool],
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.cfg = config
+        self._in_flight = in_flight
+        self._clock = clock
+        self._reads: deque[PendingRead] = deque()
+        self._age: dict[str, int] = {}
+        self._flying: list[Any] = []
+        self._flying_small = False
+        self._late_counted = False
+        # Position in the step.
+        self._step_t0: float | None = None
+        self._gap_t: float | None = None
+        self._gap_i = 0
+        self._gaps_per_step = 0
+        self._inbound = 0.0
+        # What the current gap may still take (None: all it is offered), and
+        # whether the engine is waiting in it.
+        self._quota: float | None = None
+        self._totals: dict[str, int] = {}
+        self._waiting = False
+        self._next_poll = 0.0
+        # Measured: own computation time, the quiet windows around a step
+        # boundary (from on_step_begin, and from the last receive of the
+        # previous step, to the first receive), and the arrival rate.
+        self._own: deque[float] = deque(maxlen=64)
+        self._waits: deque[float] = deque(maxlen=64)
+        self._wait_t: float | None = None
+        self._first_gaps: deque[float] = deque(maxlen=16)
+        self._boundaries: deque[float] = deque(maxlen=16)
+        self._rates: deque[float] = deque(maxlen=32)
+        self._prev_last_gap_t: float | None = None
+        self._boundary_quiet = False
+        # Counters for the log.
+        self.pieces = 0
+        self.posted_bytes = 0
+        self.late = 0
+        self.flushes = 0
+
+    # -- queue -------------------------------------------------------------
+
+    def add(self, read: PendingRead) -> None:
+        self._reads.append(read)
+        self._age.setdefault(read.request_id, 0)
+        total = self._totals.get(read.request_id, 0) + read.total_bytes
+        self._totals[read.request_id] = total
+
+    def pending(self, request_id: str) -> bool:
+        return any(r.request_id == request_id for r in self._reads)
+
+    def drop(self, request_id: str) -> None:
+        self._reads = deque(r for r in self._reads if r.request_id != request_id)
+        self._age.pop(request_id, None)
+        self._totals.pop(request_id, None)
+
+    def clear(self) -> None:
+        self._reads.clear()
+        self._age.clear()
+        self._totals.clear()
+        self._flying.clear()
+
+    @property
+    def waiting_bytes(self) -> int:
+        return sum(r.remaining_bytes for r in self._reads)
+
+    @property
+    def rate(self) -> float:
+        """Bytes per second at which KV arrives (largest recent measurement)."""
+        return max(self._rates) if len(self._rates) >= 4 else self.cfg.rate
+
+    def note_done(self, nbytes: int, seconds: float) -> None:
+        """A piece of ``nbytes`` took ``seconds`` from post to completion."""
+        if nbytes >= _RATE_MIN_BYTES and seconds > 0:
+            self._rates.append(nbytes / seconds)
+
+    # -- step structure ----------------------------------------------------
+
+    def on_step_begin(self) -> None:
+        self._step_t0 = self._clock()
+        self._gap_t = None
+        self._gap_i = 0
+        self._waiting = False
+        self._quota = None
+        if self._reads and self.cfg.policy == "gap" and not self._busy(late=False):
+            self._boundary_piece(_low(self._first_gaps))
+
+    def on_gap(self, inbound_bytes: int) -> None:
+        now = self._clock()
+        if self._gap_t is None and self._boundary_quiet:
+            if self._step_t0 is not None:
+                self._first_gaps.append(now - self._step_t0)
+            if self._prev_last_gap_t is not None:
+                self._boundaries.append(now - self._prev_last_gap_t)
+        if self._wait_t is not None and self._gap_t is not None:
+            self._waits.append(now - self._wait_t)
+        self._wait_t = None
+        self._gap_t = now
+        self._gap_i += 1
+        self._inbound = float(inbound_bytes)
+        self._waiting = False
+        self._quota = None
+        last = bool(self._gaps_per_step) and self._gap_i == self._gaps_per_step
+        if last:
+            self._prev_last_gap_t = now
+            self._boundary_quiet = True
+        if not self._reads:
+            return
+        cfg = self.cfg
+        # A small piece posted while waiting may still be coming in: the piece
+        # for the computation makes room for it. Anything else in flight is
+        # late, and nothing is added to it.
+        ahead = 0.0
+        if self._busy():
+            if not self._flying_small or cfg.policy != "gap" or last:
+                return
+            ahead = cfg.small_bytes / self.rate
+        if cfg.policy == "fixed":
+            self._post(cfg.fixed_bytes)
+        elif cfg.policy == "ratio":
+            if self._gap_i % cfg.every == 0:
+                self._post(cfg.ratio * self._totals[self._reads[0].request_id])
+        elif last:
+            self._boundary_piece(_low(self._boundaries))
+        else:
+            # Spread over the receives left in the step (in pieces no smaller
+            # than those posted while waiting); a step that cannot carry it
+            # all never reaches the quota.
+            if self._gaps_per_step:
+                left = max(self._gaps_per_step - self._gap_i, 1)
+                self._quota = max(self.waiting_bytes / left, 64 * 1024)
+            own = _low(self._own)
+            if own is None:
+                return
+            wait = _low(self._waits) or 0.0
+            room = own + cfg.wait_share * wait - cfg.margin_s - ahead
+            room -= self._inbound / self.rate
+            head = self._reads[0].request_id
+            if self._quota and self._age.get(head, 0) >= cfg.late_steps:
+                # Waited long enough: the even share, whatever the room.
+                self._take(self._quota)
+            else:
+                self._take(room * self.rate)
+
+    def on_wait(self) -> None:
+        now = self._clock()
+        if self._gap_t is not None:
+            self._own.append(now - self._gap_t)
+        self._wait_t = now
+        self._waiting = self.cfg.small_bytes > 0
+        self._next_poll = now
+
+    def on_poll(self) -> None:
+        if not self._waiting:
+            return
+        if not self._reads or self.cfg.policy != "gap":
+            self._waiting = False
+            return
+        now = self._clock()
+        if now < self._next_poll:
+            return
+        self._next_poll = now + _POLL_EVERY_S
+        if self._gaps_per_step and self._gap_i >= self._gaps_per_step:
+            return
+        if self._quota is not None and self._quota <= 0:
+            self._waiting = False
+            return
+        if not self._busy(late=False):
+            self._take(self.cfg.small_bytes)
+            self._flying_small = True
+
+    def on_step_end(self) -> None:
+        if self._gap_i:
+            self._gaps_per_step = self._gap_i
+        elif self._reads:
+            # Nothing was received in this step: nothing to protect.
+            self.flush()
+        for request_id in {r.request_id for r in self._reads}:
+            self._age[request_id] = self._age.get(request_id, 0) + 1
+        while self._reads and self._age.get(self._reads[0].request_id, 0) >= (
+            self.cfg.max_steps
+        ):
+            self.flush(self._reads[0].request_id)
+        self._gap_i = 0
+        self._gap_t = None
+        self._wait_t = None
+        self._step_t0 = None
+        self._waiting = False
+
+    def flush(self, request_id: str | None = None) -> None:
+        """Post everything that is waiting (of one request, or of all)."""
+        self.flushes += 1
+        while self._reads:
+            read = self._reads[0]
+            if request_id is not None and read.request_id != request_id:
+                break
+            if not self._post(float("inf")):
+                break
+
+    # -- posting -----------------------------------------------------------
+
+    def _boundary_piece(self, window: float | None) -> None:
+        """A piece for the quiet window around a step boundary."""
+        if window is None:
+            return
+        room = window - 2 * self.cfg.margin_s - self._inbound / self.rate
+        if self._post(room * self.rate):
+            self._boundary_quiet = False
+
+    def _take(self, nbytes: float) -> None:
+        """Post up to ``nbytes``, within what this gap may still take."""
+        if self._quota is None:
+            self._post(nbytes)
+        else:
+            self._quota -= self._post(min(nbytes, self._quota))
+
+    def _busy(self, late: bool = True) -> bool:
+        """Whether a piece is still in flight (``late``: it should be in)."""
+        if not self._flying:
+            return False
+        self._flying = [h for h in self._flying if self._in_flight(h)]
+        if not self._flying:
+            self._late_counted = False
+            return False
+        if late and not self._late_counted and not self._flying_small:
+            self._late_counted = True
+            self.late += 1
+        return True
+
+    def _post(self, budget: float) -> int:
+        """Post up to ``budget`` bytes of the first read; returns the bytes."""
+        if not self._reads or budget <= 0:
+            return 0
+        read = self._reads[0]
+        handle, nbytes = read.post(int(min(budget, 2**62)))
+        if nbytes <= 0:
+            return 0
+        if handle is not None:
+            self._flying.append(handle)
+        # A failed post drops its request (``drop``) under our feet.
+        if read.remaining_bytes <= 0 and self._reads and self._reads[0] is read:
+            self._reads.popleft()
+            if not self.pending(read.request_id):
+                self._age.pop(read.request_id, None)
+                self._totals.pop(read.request_id, None)
+        self.pieces += 1
+        self.posted_bytes += nbytes
+        self._late_counted = False
+        self._flying_small = False
+        return nbytes
+
+
+def _low(samples: deque[float]) -> float | None:
+    """About the 10th percentile; None until there is something to go on."""
+    if len(samples) < 4:
+        return None
+    ordered = sorted(samples)
+    return ordered[len(ordered) // 10]
+
+
+_active: PullPacer | None = None
+
+
+def set_active(pacer: PullPacer | None) -> None:
+    global _active
+    _active = pacer
+
+
+def on_inbound_gap(nbytes: int) -> None:
+    """It has just received the ``nbytes`` it waited for and goes on to compute."""
+    if _active is not None:
+        _active.on_gap(nbytes)
+
+
+def on_inbound_wait() -> None:
+    """Its computation is over; it starts waiting for the next receive."""
+    if _active is not None:
+        _active.on_wait()
+
+
+def on_inbound_poll() -> None:
+    """It is still waiting for the receive."""
+    if _active is not None:
+        _active.on_poll()
