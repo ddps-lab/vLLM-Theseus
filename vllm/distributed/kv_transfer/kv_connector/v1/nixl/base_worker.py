@@ -178,9 +178,7 @@ class NixlBaseConnectorWorker:
             # always differ (different areas). Therefore we can just flatten the
             # block_ids and compute the descs ids for all groups at once.
             block_arr = np.concatenate(block_ids)[None, :]
-            region_ids = np.arange(region_start, region_start + num_fa_regions)[
-                :, None
-            ]
+            region_ids = np.arange(region_start, region_start + num_fa_regions)[:, None]
             return (region_ids * num_blocks + block_arr).flatten()
 
         # Compute desc ids per group using the right stride: FA descs have
@@ -516,9 +514,7 @@ class NixlBaseConnectorWorker:
         self._pp_dst_xfer_side_handles = defaultdict[
             EngineId, dict[tuple[int, int], int]
         ](dict)
-        self._pp_region_slices = defaultdict[EngineId, dict[int, tuple[int, int]]](
-            dict
-        )
+        self._pp_region_slices = defaultdict[EngineId, dict[int, tuple[int, int]]](dict)
 
         # Map of engine_id -> num_blocks. All ranks in the same deployment will
         # have the same number of blocks.
