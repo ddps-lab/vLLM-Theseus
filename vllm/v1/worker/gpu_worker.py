@@ -75,6 +75,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.utils import compute_iteration_details, report_usage_stats
+from vllm.v1.worker.dp_utils import uneven_ubatch_enabled
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
@@ -1236,6 +1237,12 @@ class Worker(WorkerBase):
 
     def execute_dummy_batch(self) -> None:
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
+        # [theseus uneven ubatch] With VLLM_DP_UNEVEN_UBATCH an idle rank runs
+        # one token per microbatch, so that it can split like the busy ranks
+        # and does not keep them from microbatching.
+        parallel_config = self.vllm_config.parallel_config
+        if uneven_ubatch_enabled() and parallel_config.use_ubatching:
+            num_tokens = max(num_tokens, parallel_config.num_ubatches)
         self.model_runner._dummy_run(num_tokens, uniform_decode=True)
 
     def add_lora(self, lora_request: LoRARequest) -> bool:

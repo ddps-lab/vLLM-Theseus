@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 import torch.distributed as dist
 
@@ -13,6 +15,21 @@ from vllm.v1.worker.ubatch_utils import (
 )
 
 logger = init_logger(__name__)
+
+# [theseus uneven ubatch] VLLM_DP_UNEVEN_UBATCH=1: when the DP ranks microbatch
+# without cudagraphs, every rank splits its own tokens instead of being padded
+# to the largest rank. Microbatching then needs one rank that passes its token
+# threshold and every rank able to give each microbatch at least one token,
+# rather than every rank passing its threshold and no rank's last microbatch
+# being all padding. Only for MoE communication that carries its own row
+# counts per rank (p2p_nccl, p2p_nixl, the AFD connectors); backends that read
+# the per-rank sizes from DPMetadata need the padding. Must be the same on all
+# ranks. Unset or 0: the upstream rule.
+_UNEVEN_UBATCH = os.environ.get("VLLM_DP_UNEVEN_UBATCH", "0") == "1"
+
+
+def uneven_ubatch_enabled() -> bool:
+    return _UNEVEN_UBATCH
 
 
 def _get_device_and_group(parallel_config: ParallelConfig):
@@ -39,16 +56,19 @@ def _run_ar(
     padded_num_tokens_per_ubatch: int,
     cudagraph_mode: int,
     parallel_config: ParallelConfig,
+    can_ubatch: bool = False,
 ) -> torch.Tensor:
     dp_size = parallel_config.data_parallel_size
     dp_rank = parallel_config.data_parallel_rank
     device, group = _get_device_and_group(parallel_config)
     # Populate this rank's contribution on CPU to reduce GPU syncs.
-    tensor_cpu = torch.zeros(4, dp_size, dtype=torch.int32)
+    tensor_cpu = torch.zeros(5, dp_size, dtype=torch.int32)
     tensor_cpu[0][dp_rank] = orig_num_tokens_per_ubatch
     tensor_cpu[1][dp_rank] = padded_num_tokens_per_ubatch
     tensor_cpu[2][dp_rank] = 1 if should_ubatch else 0
     tensor_cpu[3][dp_rank] = cudagraph_mode
+    # [theseus uneven ubatch] Row 4: this rank can split its own tokens.
+    tensor_cpu[4][dp_rank] = 1 if can_ubatch else 0
     tensor = tensor_cpu.to(device, non_blocking=True)
     dist.all_reduce(tensor, group=group)
     return tensor
@@ -84,6 +104,14 @@ def _post_process_ubatch(tensor: torch.Tensor, num_ubatches: int) -> bool:
     return should_ubatch
 
 
+def _post_process_ubatch_uneven(tensor: torch.Tensor) -> bool:
+    """[theseus uneven ubatch] Microbatch when one rank passes its token
+    threshold and every rank can split its own tokens (row 4)."""
+    any_wants = bool(torch.any(tensor[2] == 1).item())
+    all_can = bool(torch.all(tensor[4] == 1).item())
+    return any_wants and all_can
+
+
 def _post_process_dp_padding(tensor: torch.Tensor, should_dp_pad: bool) -> torch.Tensor:
     num_tokens_across_dp = tensor[1, :]
     if should_dp_pad:
@@ -114,6 +142,7 @@ def _synchronize_dp_ranks(
     should_attempt_ubatching: bool,
     cudagraph_mode: int,
     parallel_config: ParallelConfig,
+    can_ubatch: bool = False,
 ) -> tuple[bool, torch.Tensor | None, int]:
     """
     1. Decides if each DP rank is going to microbatch. Either all ranks
@@ -144,6 +173,7 @@ def _synchronize_dp_ranks(
         padded_num_tokens_per_ubatch=num_tokens_padded,
         cudagraph_mode=cudagraph_mode,
         parallel_config=parallel_config,
+        can_ubatch=can_ubatch,
     )
 
     # Synchronize cudagraph_mode across ranks first (take min).
@@ -151,15 +181,22 @@ def _synchronize_dp_ranks(
     # cudagraph mode to determine whether DP padding is needed.
     synced_cudagraph_mode = _post_process_cudagraph_mode(tensor)
 
-    # Check conditions for microbatching
-    should_ubatch = _post_process_ubatch(tensor, parallel_config.num_ubatches)
+    if _UNEVEN_UBATCH and synced_cudagraph_mode == 0:
+        # [theseus uneven ubatch] No DP padding: every rank runs and splits
+        # its own token count (see the setting).
+        should_ubatch = _post_process_ubatch_uneven(tensor)
+        should_dp_pad = False
+    else:
+        # Check conditions for microbatching
+        should_ubatch = _post_process_ubatch(tensor, parallel_config.num_ubatches)
 
-    # DP padding is needed when cudagraph is enabled (synced across ranks)
-    # or when ubatching/DBO is active (ubatching requires uniform batch
-    # sizes across DP ranks currently).
-    # Use the synced runtime cudagraph mode rather than the compilation config
-    # so we can avoid padding when cudagraph is not enabled for this step.
-    should_dp_pad = synced_cudagraph_mode != 0 or should_ubatch
+        # DP padding is needed when cudagraph is enabled (synced across ranks)
+        # or when ubatching/DBO is active (ubatching requires uniform batch
+        # sizes across DP ranks currently).
+        # Use the synced runtime cudagraph mode rather than the compilation
+        # config so we can avoid padding when cudagraph is not enabled for
+        # this step.
+        should_dp_pad = synced_cudagraph_mode != 0 or should_ubatch
 
     # Pad all DP ranks up to the maximum token count across ranks if
     # should_dp_pad is True
@@ -222,6 +259,14 @@ def coordinate_batch_across_dp(
     if num_tokens_padded is None:
         num_tokens_padded = num_tokens_unpadded
 
+    # [theseus uneven ubatch] This rank can split its own tokens when every
+    # microbatch gets at least one of them.
+    can_ubatch = (
+        allow_microbatching
+        and parallel_config.use_ubatching
+        and num_tokens_unpadded >= parallel_config.num_ubatches
+    )
+
     (should_ubatch, num_tokens_after_padding, synced_cudagraph_mode) = (
         _synchronize_dp_ranks(
             num_tokens_unpadded,
@@ -229,6 +274,7 @@ def coordinate_batch_across_dp(
             should_attempt_ubatching,
             cudagraph_mode,
             parallel_config,
+            can_ubatch=can_ubatch,
         )
     )
 

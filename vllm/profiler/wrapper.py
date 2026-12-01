@@ -215,20 +215,27 @@ class TorchProfilerWrapper(WorkerProfiler):
                     profiler_config.active_iterations,
                 )
 
-        self.profiler = torch.profiler.profile(
-            activities=[TorchProfilerActivityMap[activity] for activity in activities],
-            schedule=profiler_schedule,
-            record_shapes=profiler_config.torch_profiler_record_shapes,
-            profile_memory=profiler_config.torch_profiler_with_memory,
-            with_stack=profiler_config.torch_profiler_with_stack,
-            with_flops=profiler_config.torch_profiler_with_flops,
-            on_trace_ready=trace_handler,
-            experimental_config=(
-                torch.profiler._ExperimentalConfig(profile_all_threads=True)
-                if profiler_config.torch_profiler_all_threads
-                else None
-            ),
-        )
+        def new_profiler() -> torch.profiler.profile:
+            return torch.profiler.profile(
+                activities=[TorchProfilerActivityMap[a] for a in activities],
+                schedule=profiler_schedule,
+                record_shapes=profiler_config.torch_profiler_record_shapes,
+                profile_memory=profiler_config.torch_profiler_with_memory,
+                with_stack=profiler_config.torch_profiler_with_stack,
+                with_flops=profiler_config.torch_profiler_with_flops,
+                on_trace_ready=trace_handler,
+                experimental_config=(
+                    torch.profiler._ExperimentalConfig(profile_all_threads=True)
+                    if profiler_config.torch_profiler_all_threads
+                    else None
+                ),
+            )
+
+        # A torch profiler runs its schedule once (repeat=1), so every
+        # start_profile after the first gets a fresh one.
+        self._new_profiler = new_profiler
+        self._sessions = 0
+        self.profiler = new_profiler()
 
         # Track if we're using a schedule (need to call step())
         self._uses_schedule = profiler_schedule is not None
@@ -236,10 +243,11 @@ class TorchProfilerWrapper(WorkerProfiler):
         # Subtract 1 because profiler.start() already consumes step 0
         # (WAIT or WARMUP), so only wait + warmup - 1 non-active steps
         # remain to be advanced through via profiler.step() calls.
-        self._warmup_steps_remaining = max(
+        self._warmup_steps_total = max(
             profiler_config.wait_iterations + profiler_config.warmup_iterations - 1,
             0,
         )
+        self._warmup_steps_remaining = self._warmup_steps_total
 
     def _build_profiler_table(
         self,
@@ -265,6 +273,10 @@ class TorchProfilerWrapper(WorkerProfiler):
 
     @override
     def _start(self) -> None:
+        if self._sessions > 0:
+            self.profiler = self._new_profiler()
+            self._warmup_steps_remaining = self._warmup_steps_total
+        self._sessions += 1
         self.profiler.start()
 
     @override

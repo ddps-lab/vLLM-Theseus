@@ -6,6 +6,7 @@ import itertools
 import logging
 import os
 import queue
+import struct
 import threading
 import time
 import uuid
@@ -84,6 +85,56 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# VLLM_NIXL_KV_READLOG=<path prefix>: the pull consumer appends one record per
+# posted READ and one per READ seen complete to <prefix>.<pid>.bin, as six
+# little-endian int64: kind, wall-clock ns, READ number, a, b, c.
+#   kind 0 (posted):   a = descriptors, b = ns spent posting, c = producer PP rank
+#   kind 1 (complete): a = bytes, b = transfer us, c = post us (NIXL telemetry);
+#                      the time is when get_finished saw it, at the end of a step
+#   kind 2 (failed)
+# With the paced pull (pull_pacer.py) every posted piece is a READ of its own,
+# and the end of a step in which KV was waiting or posted adds, with READ
+# number -1:
+#   kind 4: a = pieces posted so far, b = bytes posted so far, c = bytes waiting
+#   kind 5: a = arrival rate in use (B/s), b = pieces found late so far,
+#           c = times everything waiting was posted at once
+_KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
+
+
+class _KvReadLog:
+    def __init__(self, prefix: str) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        self._fd = os.open(f"{prefix}.{os.getpid()}.bin", flags, 0o644)
+        self._numbers: dict[int, int] = {}
+        self._next = 0
+
+    def posted(self, handle: int, descs: int, post_ns: int, pp_rank: int) -> None:
+        number = self._numbers[handle] = self._next
+        self._next += 1
+        self._write(0, number, descs, post_ns, pp_rank)
+
+    def finished(self, kind: int, handle: int | None, a: int, b: int, c: int) -> None:
+        number = self._numbers.pop(handle, -1) if handle is not None else -1
+        self._write(kind, number, a, b, c)
+
+    def note(self, kind: int, a: int, b: int, c: int) -> None:
+        self._write(kind, -1, a, b, c)
+
+    def _write(self, kind: int, number: int, a: int, b: int, c: int) -> None:
+        os.write(
+            self._fd, struct.pack("<qqqqqq", kind, time.time_ns(), number, a, b, c)
+        )
+
+
+_kv_readlog: _KvReadLog | None = None
+
+
+def kv_readlog() -> _KvReadLog | None:
+    global _kv_readlog
+    if _KV_READLOG_PATH and _kv_readlog is None:
+        _kv_readlog = _KvReadLog(_KV_READLOG_PATH)
+    return _kv_readlog
+
 
 class NixlBaseConnectorWorker:
     """Base implementation of Worker side methods shared by pull and push."""
@@ -94,9 +145,17 @@ class NixlBaseConnectorWorker:
         dst_num_blocks: int,
         block_size_ratio: float | None,
         physical_blocks_per_logical: int,
+        region_start: int = 0,
+        num_regions: int | None = None,
     ) -> np.ndarray:
-        """Compute NIXL descriptor IDs for given block IDs."""
-        num_fa_regions = self.num_regions
+        """Compute NIXL descriptor IDs for given block IDs.
+
+        ``region_start``/``num_regions`` restrict the IDs to a contiguous
+        region window (pull from a PP-sharded producer).
+        """
+        num_fa_regions = self.num_regions if num_regions is None else num_regions
+        if region_start or num_regions is not None:
+            assert not self._has_mamba, "Region windows are attention-only."
         num_ssm_regions = 0
         if self._has_mamba:
             assert self._conv_decomp is not None
@@ -119,7 +178,7 @@ class NixlBaseConnectorWorker:
             # always differ (different areas). Therefore we can just flatten the
             # block_ids and compute the descs ids for all groups at once.
             block_arr = np.concatenate(block_ids)[None, :]
-            region_ids = np.arange(num_fa_regions)[:, None]
+            region_ids = np.arange(region_start, region_start + num_fa_regions)[:, None]
             return (region_ids * num_blocks + block_arr).flatten()
 
         # Compute desc ids per group using the right stride: FA descs have
@@ -448,6 +507,14 @@ class NixlBaseConnectorWorker:
         self.src_xfer_handles_by_tp_ratio: dict[int, list[int]] = {}
         # Map of engine_id -> {tp_rank: nixl_prepped_dlist_handle (int)}.
         self.dst_xfer_side_handles = defaultdict[EngineId, dict[int, int]](dict)
+        # Pull from a PP-sharded producer (this side holds the full model):
+        # engine_id -> {(pp_rank, tp_rank): remote dlist handle}, and
+        # engine_id -> {pp_rank: (first local region, region count)} for the
+        # contiguous layer slice each producer PP rank holds.
+        self._pp_dst_xfer_side_handles = defaultdict[
+            EngineId, dict[tuple[int, int], int]
+        ](dict)
+        self._pp_region_slices = defaultdict[EngineId, dict[int, tuple[int, int]]](dict)
 
         # Map of engine_id -> num_blocks. All ranks in the same deployment will
         # have the same number of blocks.
@@ -697,7 +764,11 @@ class NixlBaseConnectorWorker:
                     )
                 else:
                     remote_agent_name = self.add_remote_agent(
-                        metadata, remote_rank, remote_tp_size
+                        metadata,
+                        remote_rank,
+                        remote_tp_size,
+                        remote_pp_rank,
+                        remote_pp_size,
                     )
                 setup_agent_time = time.perf_counter()
                 logger.debug(
@@ -905,6 +976,7 @@ class NixlBaseConnectorWorker:
             meta.remote.host,
             meta.remote.port,
             meta.tp_size,
+            meta.pp_size,
         )
         if fut is None:
             # Already handshaked — only happens if caller does not pre-check.
@@ -1388,8 +1460,13 @@ class NixlBaseConnectorWorker:
         plan: TPMapping,
         nixl_agent_meta: NixlAgentMetadata,
         block_size_ratio: int,
+        region_start: int = 0,
     ) -> np.ndarray:
-        """Build remote FA descriptors for all layers as an Nx3 uint64 array."""
+        """Build remote FA descriptors for all layers as an Nx3 uint64 array.
+
+        ``region_start`` is the local index of the remote's first region
+        (non-zero when the remote is one rank of a PP-sharded producer).
+        """
         assert self.transfer_topo is not None
         assert nixl_agent_meta.kv_caches_base_addr, (
             "Remote KV cache base addresses must not be empty."
@@ -1405,10 +1482,10 @@ class NixlBaseConnectorWorker:
         block_arange = np.arange(num_blocks, dtype=np.uint64)
         parts: list[np.ndarray] = []
         for i, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
-            replicated = self._is_region_replicated(i)
+            replicated = self._is_region_replicated(region_start + i)
             # Read our whole local region size from remote..
             local_block_len = self.get_backend_aware_kv_block_len(
-                layer_idx=i, first_split=True, mamba_view=False
+                layer_idx=region_start + i, first_split=True, mamba_view=False
             )
             remote_kv_block_len = local_block_len // block_size_ratio
             if block_size_ratio > 1:
@@ -1476,10 +1553,17 @@ class NixlBaseConnectorWorker:
         nixl_agent_meta: NixlAgentMetadata,
         remote_tp_rank: int = 0,
         remote_tp_size: int = 1,
+        remote_pp_rank: int = 0,
+        remote_pp_size: int = 1,
     ) -> str:
         """
         Add the remote NIXL agent and prepare the descriptors for reading cache
         blocks from remote.
+
+        A PP-sharded producer (``remote_pp_size > 1``) is one agent per PP
+        rank, each holding a contiguous layer slice. When this side holds the
+        full model, every such agent gets its own remote descriptor list and
+        the local region window its layers map to.
 
         In particular, handle both homogeneous and heterogeneous TP. The former
         requires local rank_i to read from remote rank_i.
@@ -1522,14 +1606,15 @@ class NixlBaseConnectorWorker:
         """  # noqa: E501
         engine_id = nixl_agent_meta.engine_id
         # TODO re-evaluate refreshing for scaling/recovery
-        if (0, remote_tp_rank) in self._remote_agents.get(engine_id, {}):
+        remote_key = (remote_pp_rank, remote_tp_rank)
+        if remote_key in self._remote_agents.get(engine_id, {}):
             logger.debug(
                 "Remote agent with engine_id %s and rank"
                 "%s already exchanged metadata, skip handshake.",
                 engine_id,
-                remote_tp_rank,
+                remote_key,
             )
-            return self._remote_agents[engine_id][(0, remote_tp_rank)]
+            return self._remote_agents[engine_id][remote_key]
 
         # Compare physical regions, not self.num_regions (doubled by
         # FlashInfer's virtual K/V split).
@@ -1548,6 +1633,32 @@ class NixlBaseConnectorWorker:
                 start:end
             ]
             nixl_agent_meta.block_lens = nixl_agent_meta.block_lens[start:end]
+
+        # Pull from a PP-sharded producer while this side holds the full
+        # model: the remote rank registered only its layer slice. PP ranks are
+        # handshaken in increasing order, so its slice starts where the
+        # earlier ranks' regions end.
+        pull_from_pp = remote_pp_size > 1 and self.pp_size == 1
+        region_start = 0
+        if pull_from_pp:
+            if self._has_mamba or self._is_hma_required:
+                raise NotImplementedError(
+                    "Pulling from a pipeline-parallel producer is not supported "
+                    "with Mamba or hybrid KV cache layouts (HMA)."
+                )
+            assert self.num_regions == num_local_regions
+            slices = self._pp_region_slices[engine_id]
+            assert all(r in slices for r in range(remote_pp_rank)), (
+                "Producer PP ranks must be registered in increasing order."
+            )
+            region_start = sum(slices[r][1] for r in range(remote_pp_rank))
+            num_remote_regions = len(nixl_agent_meta.kv_caches_base_addr)
+            assert region_start + num_remote_regions <= num_local_regions
+            if remote_pp_rank == remote_pp_size - 1:
+                assert region_start + num_remote_regions == num_local_regions, (
+                    "Producer PP ranks must cover all KV layers together."
+                )
+            slices[remote_pp_rank] = (region_start, num_remote_regions)
 
         ### Register remote engine in TransferTopology (idempotent).
         assert self.transfer_topo is not None
@@ -1590,11 +1701,18 @@ class NixlBaseConnectorWorker:
         self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
             nixl_agent_meta.kv_caches_base_addr
         )
-        self._validate_remote_agent_handshake(nixl_agent_meta, remote_tp_size)
+        self._validate_remote_agent_handshake(
+            nixl_agent_meta, remote_tp_size, region_start
+        )
 
         # This is 1 when P and D `--tensor-parallel-size` match. Otherwise,
         # this is the ratio between the two sizes.
         tp_ratio = transfer_topo.tp_ratio(remote_tp_size)
+        if pull_from_pp and (tp_ratio != 1 or block_size_ratio != 1):
+            raise NotImplementedError(
+                "Pulling from a pipeline-parallel producer needs the same TP "
+                "size and block size on both sides."
+            )
 
         logger.debug(
             "Registering remote agent (%s, rank %s) memory regions with tp_ratio %s",
@@ -1638,6 +1756,7 @@ class NixlBaseConnectorWorker:
             plan,
             nixl_agent_meta,
             block_size_ratio,
+            region_start,
         )
         logger.debug(
             "Created %s blocks for dst engine %s with remote rank %s and local rank %s",
@@ -1657,9 +1776,22 @@ class NixlBaseConnectorWorker:
 
         # Register with NIXL.
         descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
-        self.dst_xfer_side_handles[engine_id][remote_tp_rank] = (
-            self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, descs)
+        remote_dlist_handle = self.nixl_wrapper.prep_xfer_dlist(
+            remote_agent_name, descs
         )
+        if pull_from_pp:
+            self._pp_dst_xfer_side_handles[engine_id][remote_key] = remote_dlist_handle
+            logger.info(
+                "Registered PP-sharded producer %s pp_rank %s tp_rank %s: "
+                "%s regions from local region %s",
+                engine_id,
+                remote_pp_rank,
+                remote_tp_rank,
+                len(nixl_agent_meta.kv_caches_base_addr),
+                region_start,
+            )
+        else:
+            self.dst_xfer_side_handles[engine_id][remote_tp_rank] = remote_dlist_handle
 
         if block_size_ratio > 1:
             # when prefill with smaller block_size, we need to init a
@@ -1671,12 +1803,26 @@ class NixlBaseConnectorWorker:
         return remote_agent_name
 
     def _validate_remote_agent_handshake(
-        self, nixl_agent_meta: NixlAgentMetadata, remote_tp_size: int
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        remote_tp_size: int,
+        region_start: int = 0,
     ):
         """
         Validate the remote agent handshake metadata ensuring the
         invariants hold true.
+
+        ``region_start`` is the local index of the remote's first region; the
+        remote covers ``len(nixl_agent_meta.block_lens)`` regions from there
+        (all of them unless it is one rank of a PP-sharded producer).
         """
+        local_block_lens = self.block_len_per_layer[
+            region_start : region_start + len(nixl_agent_meta.block_lens)
+        ]
+        if region_start == 0 and nixl_agent_meta.engine_id not in (
+            self._pp_region_slices
+        ):
+            local_block_lens = self.block_len_per_layer
         remote_engine_id = nixl_agent_meta.engine_id
 
         assert self.transfer_topo is not None
@@ -1778,7 +1924,7 @@ class NixlBaseConnectorWorker:
         # replication caps per-rank heads at 1 when tp > total_kv_heads
         # (issue #45330). Mamba uses the ssm_sizes counterpart, so skip here.
         if not self._has_mamba:
-            assert len(self.block_len_per_layer) == len(nixl_agent_meta.block_lens), (
+            assert len(local_block_lens) == len(nixl_agent_meta.block_lens), (
                 "Number of KV layers must match between prefill and decode"
             )
             model_replicated = self.use_mla or self.transfer_topo.is_kv_replicated(
@@ -1787,8 +1933,10 @@ class NixlBaseConnectorWorker:
             total_kv_heads = self.transfer_topo.total_num_kv_heads
             local_heads = self.transfer_topo.local_physical_heads
             remote_heads = max(1, total_kv_heads // remote_tp_size)
-            for i, local_len in enumerate(self.block_len_per_layer):
-                replicated = model_replicated or self._is_region_replicated(i)
+            for i, local_len in enumerate(local_block_lens):
+                replicated = model_replicated or self._is_region_replicated(
+                    region_start + i
+                )
                 remote_len = nixl_agent_meta.block_lens[i]
                 if replicated:
                     assert local_len // block_size_ratio == remote_len, (
@@ -1820,7 +1968,7 @@ class NixlBaseConnectorWorker:
         # TP workers that handhshake with same remote have same #blocks.
         assert self.dst_num_blocks[remote_engine_id] == nixl_agent_meta.num_blocks
         # Same number of regions/~layers.
-        assert len(nixl_agent_meta.kv_caches_base_addr) == len(self.block_len_per_layer)
+        assert len(nixl_agent_meta.kv_caches_base_addr) == len(local_block_lens)
 
     def sync_recved_kv_to_device(self, req_id: str, meta: ReqMeta):
         """copy recved kv from host buffer to device."""
@@ -1952,6 +2100,7 @@ class NixlBaseConnectorWorker:
         to track which workers are done.
         """
         assert self.transfer_topo is not None
+        self._kv_step_end()
         done_sending = self._get_new_notifs()
         done_recving = self._pop_done_transfers(self._recving_transfers)
 
@@ -2107,6 +2256,14 @@ class NixlBaseConnectorWorker:
                         # Get telemetry from NIXL
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
                         self.xfer_stats.record_transfer(res)
+                        if (log := kv_readlog()) is not None:
+                            log.finished(
+                                1,
+                                handle,
+                                res.totalBytes,
+                                res.xferDuration,
+                                res.postDuration,
+                            )
                         self.nixl_wrapper.release_xfer_handle(handle)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
@@ -2118,6 +2275,8 @@ class NixlBaseConnectorWorker:
                             req_id=req_id,
                             xfer_state=xfer_state,
                         )
+                        if (log := kv_readlog()) is not None:
+                            log.finished(2, handle, 0, 0, 0)
                         self._handle_failed_transfer(req_id, handle)
                 except Exception as e:
                     self._log_failure(
@@ -2128,13 +2287,20 @@ class NixlBaseConnectorWorker:
                     )
                     self._handle_failed_transfer(req_id, handle)
 
-            if not in_progress:
+            if not in_progress and not self._has_pending_reads(req_id):
                 # Only report request as completed when all transfers are done.
                 done_req_ids.add(req_id)
                 del transfers[req_id]
             else:
                 transfers[req_id] = in_progress
         return done_req_ids
+
+    def _kv_step_end(self) -> None:
+        """Called once per step, before the finished transfers are collected."""
+
+    def _has_pending_reads(self, req_id: str) -> bool:
+        """Whether part of the request's KV is still to be posted (paced pull)."""
+        return False
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):
         """
@@ -2418,6 +2584,9 @@ class NixlBaseConnectorWorker:
         # Notif-only engines (push-mode D side) have no descriptor state.
         for handle in self.dst_xfer_side_handles.pop(engine_id, {}).values():
             self.nixl_wrapper.release_dlist_handle(handle)
+        for handle in self._pp_dst_xfer_side_handles.pop(engine_id, {}).values():
+            self.nixl_wrapper.release_dlist_handle(handle)
+        self._pp_region_slices.pop(engine_id, None)
         for agent_name in self._remote_agents.pop(engine_id).values():
             self.nixl_wrapper.remove_remote_agent(agent_name)
 
