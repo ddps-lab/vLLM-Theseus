@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     VLLM_USE_FASTOKENS: bool = False
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
     VLLM_SHM_BUSY_LOOP_S: float | None = None
-    VLLM_P2P_FUSED_PLAN: bool = False
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
     VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE: int = 256
@@ -722,10 +721,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         if "VLLM_SHM_BUSY_LOOP_S" in os.environ
         else None
     ),
-    # If set to 1, the P2P all-to-all engine plans a dispatch and sums the
-    # returned partials with one Triton kernel each, and the senders pack
-    # their rows with one (same values as the torch ops; CUDA only).
-    "VLLM_P2P_FUSED_PLAN": lambda: os.environ.get("VLLM_P2P_FUSED_PLAN", "0") == "1",
     # path to cudatoolkit home directory, under which should be bin, include,
     # and lib directories.
     "CUDA_HOME": lambda: os.environ.get("CUDA_HOME", None),
