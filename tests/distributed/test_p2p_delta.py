@@ -20,9 +20,13 @@ import types
 import pytest
 import torch
 
+from vllm.distributed.device_communicators import link_pacer
+from vllm.distributed.device_communicators.format_switch import FormatSwitch
 from vllm.distributed.device_communicators.p2p_delta import (
     CombineConfig,
     DeltaDispatchConfig,
+    FormatLevel,
+    format_levels,
 )
 from vllm.distributed.device_communicators.p2p_nixl_all2all import (
     P2pNixlAll2AllEngine,
@@ -318,6 +322,9 @@ def run(
     combine=None,
     tables=None,
     pump=0,
+    levels=None,
+    switch_of=None,
+    keep=None,
 ):
     """Run every forward through one world (``mode`` "off", a delta mode or a
     ``delta_dispatch`` mapping; ``combine`` the combine settings; ``tables``
@@ -326,17 +333,28 @@ def run(
     first num_recv) and the receive counts, and for stateful modes both
     sides' states after every layer. ``pump``: after the combines are sent,
     poll every engine that many times (the ranks run one after the other here,
-    so a combine staged for later is posted by its rank's polling loops)."""
+    so a combine staged for later is posted by its rank's polling loops).
+    [theseus p2p_nixl adaptive] ``levels`` (the extra config's ``levels``,
+    ``mode`` then unused) with the switch settings ``switch_of(rank)``;
+    ``keep["ranks"]`` gets the ranks."""
     if mode == "off":
         engines = make_engines(monkeypatch, world, ubatches)
     else:
-        raw = {"mode": mode} if isinstance(mode, str) else dict(mode)
-        cfg = DeltaDispatchConfig.from_mapping(raw)
-        ccfg = CombineConfig.from_mapping(combine)
+        if levels is None:
+            raw = {"mode": mode} if isinstance(mode, str) else dict(mode)
+            cfg = DeltaDispatchConfig.from_mapping(raw)
+            ccfg = CombineConfig.from_mapping(combine)
+            used, key = [FormatLevel(cfg.mode, cfg, ccfg)], repr((raw, combine))
+        else:
+            used, key = format_levels({"levels": levels}), repr(levels)
+            cfg, ccfg = used[0].dispatch, used[0].combine
         settings = {
-            "delta_row_bytes": cfg.max_row_bytes(HIDDEN),
-            "combine_row_bytes": ccfg.max_row_bytes(HIDDEN) if ccfg.enabled else 0,
-            "settings": repr((raw, combine)),
+            "delta_row_bytes": max(lv.dispatch.max_row_bytes(HIDDEN) for lv in used),
+            "combine_row_bytes": max(
+                (lv.combine.max_row_bytes(HIDDEN) for lv in used if lv.combine.enabled),
+                default=0,
+            ),
+            "settings": key,
         }
         engines = make_engines(monkeypatch, world, ubatches, lambda rank: settings)
         ranks = []
@@ -344,7 +362,25 @@ def run(
             layers = P2pDeltaLayers()
             for layer in MOE_LAYERS:
                 layers.register(layer, norm)
-            ranks.append(P2pDeltaRank(cfg, ccfg, layers, HIDDEN, MAX_TOKENS, world, r))
+            switch = None
+            if levels is not None:
+                names = [lv.name for lv in used]
+                switch = FormatSwitch(names, switch_of(r), engines[r]._pacer, r)
+            ranks.append(
+                P2pDeltaRank(
+                    cfg,
+                    ccfg,
+                    layers,
+                    HIDDEN,
+                    MAX_TOKENS,
+                    world,
+                    r,
+                    None if levels is None else used,
+                    switch,
+                )
+            )
+        if keep is not None:
+            keep["ranks"] = ranks
     pfs = []
     for r, engine in enumerate(engines):
         per_layer = {}
@@ -1203,6 +1239,7 @@ def test_copy_matches_afd_plugin():
 
     modes = [
         ("full_bf16", None),
+        ("bf16_state", None),
         ("delta_fp32", None),
         ("delta_int8", "int8"),
         ("delta_int4", None),
@@ -1223,3 +1260,264 @@ def test_copy_matches_afd_plugin():
         theirs = combine_round(plugin, code, code)
         for a, b in zip(ours, theirs, strict=True):
             assert torch.equal(a, b), code
+
+
+@pytest.mark.parametrize("mode", ["off", "delta_fp32"])
+def test_link_limit_keeps_outputs_and_holds_arrivals(monkeypatch, tmp_path, mode):
+    """[theseus p2p_nixl] With the software link limit on (link_pacer), the
+    outputs are those of the unlimited run, and every stamped notification is
+    taken in no earlier than its arrival time over the limited link."""
+    world, ubatches = 2, 2
+    gen = torch.Generator().manual_seed(4242)
+    norm = FusedAddNorm(
+        (1 + 0.1 * torch.randn(HIDDEN, generator=gen)).to(torch.bfloat16)
+    )
+    coef = 0.2 * torch.randn(NUM_EXPERTS, generator=gen)
+    forwards = make_forwards(world, ubatches, norm, gen)
+    args = (monkeypatch, world, ubatches, False, forwards, coef, mode, 1.0, norm)
+    free, _ = run(*args)
+    logs: list = []
+
+    def log_from_env(prefix, tag):
+        log = link_pacer.TransferLog(str(tmp_path / f"x.{tag}.tsv"))
+        logs.append(log)
+        return log
+
+    monkeypatch.setenv("VLLM_P2P_NIXL_PACE_MBIT", "50")
+    monkeypatch.setattr(link_pacer, "log_from_env", log_from_env)
+    limited, _ = run(*args)
+    assert free.keys() == limited.keys()
+    for key, plain in free.items():
+        for name, value in plain.items():
+            if isinstance(value, torch.Tensor):
+                assert torch.equal(limited[key][name], value), (key, name)
+            else:
+                assert limited[key][name] == value, (key, name)
+    sent, received = [], []
+    for log in logs:
+        log.flush()
+        with open(log.path) as f:
+            lines = f.read().splitlines()[1:]
+        for line in lines:
+            kind, t_ns, arrival_ns, _peer, nbytes, notif = line.split("\t")
+            if kind == "S":
+                sent.append((notif, int(t_ns), int(arrival_ns), int(nbytes)))
+            elif kind == "R":
+                received.append((notif, int(t_ns), int(arrival_ns)))
+    assert sent and len(received) == len(sent)
+    assert all(t >= arrival for _, t, arrival in received)
+    assert all(link_pacer.STAMP_SEP not in notif.encode() for notif, _, _ in received)
+    # The limit delays: a transfer with rows arrives after it was issued, by
+    # at least its bytes at the link rate (no burst).
+    rate = 50e6 / 8 / 1e9
+    assert all(
+        arrival - t >= nbytes / rate - 1 for _, t, arrival, nbytes in sent if nbytes
+    )
+
+
+# ------------------------------------------- [theseus p2p_nixl adaptive]
+LOSSLESS_LEVELS = [
+    {"name": "bf16", "delta_dispatch": {"mode": "bf16_state"}},
+    {"name": "fp32", "delta_dispatch": {"mode": "delta_fp32"}},
+]
+LOSSY_LEVELS = [
+    {"name": "bf16", "delta_dispatch": {"mode": "bf16_state"}},
+    {
+        "name": "int8",
+        "delta_dispatch": {"mode": "delta_int8", "first": "int8"},
+        "combine": {"mode": "int8"},
+    },
+    {
+        "name": "nvfp4",
+        "delta_dispatch": {"mode": "delta_nvfp4", "first": "nvfp4"},
+        "combine": {"mode": "nvfp4"},
+    },
+]
+
+
+def switching_world(seed, world):
+    gen = torch.Generator().manual_seed(seed)
+    norm = FusedAddNorm(
+        (1 + 0.1 * torch.randn(HIDDEN, generator=gen)).to(torch.bfloat16)
+    )
+    coef = 0.2 * torch.randn(NUM_EXPERTS, generator=gen)
+    return norm, coef, make_forwards(world, 2, norm, gen)
+
+
+def assert_sides_agree(world, forwards, states):
+    """Every row sent so far has equal states on its two sides."""
+    for (f, layer), rows in visited_rows(world, forwards).items():
+        per_rank = states[f, layer]
+        tokens = {key: v[1].shape[0] for key, v in forwards[f][layer].items()}
+        for r, u, dest, t in rows:
+            attn = per_rank[r][0][u][dest * tokens[r, u] + t]
+            assert torch.equal(attn, per_rank[dest][1][u][r * MAX_TOKENS + t]), (
+                f,
+                layer,
+                r,
+                u,
+                dest,
+                t,
+            )
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("rule", ["cycle_step", "cycle_layer"])
+@pytest.mark.parametrize("world", [2, 4])
+def test_switching_lossless_levels_matches_off(monkeypatch, world, rule, fixed):
+    """Switching between two lossless levels every step or every MoE layer
+    gives the plain path's expert inputs and outputs bit for bit, both sides'
+    states stay equal, and both levels were sent."""
+    norm, coef, forwards = switching_world(7 + world, world)
+    args = (monkeypatch, world, 2, fixed, forwards, coef)
+    off, _ = run(*args, "off", 1.0, norm)
+    keep: dict = {}
+    delta, states = run(
+        *args,
+        None,
+        1.0,
+        norm,
+        levels=LOSSLESS_LEVELS,
+        switch_of=lambda r: {"rule": rule, "log_s": 0},
+        keep=keep,
+    )
+    assert_matches_off(off, delta)
+    assert_sides_agree(world, forwards, states)
+    for rank in keep["ranks"]:
+        assert all(rank.switch._counts), rank.switch._counts
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_switching_lossy_levels_keeps_states_equal(monkeypatch, fixed):
+    """Levels of different row and combine formats (one without combine
+    compression) changing every MoE layer, and the two ranks of EP 2 on
+    different levels: own-only tokens stay exact, the others close, both
+    sides' states equal."""
+    world = 2
+    norm, coef, forwards = switching_world(17, world)
+    args = (monkeypatch, world, 2, fixed, forwards, coef)
+    off, _ = run(*args, "off", 1.0, norm)
+    rules = [{"rule": "cycle_layer", "log_s": 0}, {"level": "nvfp4", "log_s": 0}]
+    delta, states = run(
+        *args,
+        None,
+        1.0,
+        norm,
+        levels=LOSSY_LEVELS,
+        switch_of=lambda r: rules[r],
+    )
+    errors = []
+    for (f, layer, r, u), plain in off.items():
+        got = delta[f, layer, r, u]["out"]
+        ids = forwards[f][layer][r, u][2].long()
+        only_own = (ids // (NUM_EXPERTS // world) == r).all(-1)
+        assert torch.equal(got[only_own], plain["out"][only_own])
+        if (~only_own).any():
+            p, g = plain["out"][~only_own].float(), got[~only_own].float()
+            errors.append((g - p).norm(dim=-1) / p.norm(dim=-1).clamp_min(1e-6))
+    errors = torch.cat(errors)
+    assert (errors > 0).any() and float(errors.median()) < 0.2
+    assert_sides_agree(world, forwards, states)
+
+
+def test_mixed_levels_from_several_peers_are_refused(monkeypatch):
+    """A receiver takes one level per dispatch: with 4 ranks on different
+    levels the first receive stops with a clear error."""
+    world = 4
+    norm, coef, forwards = switching_world(23, world)
+    with pytest.raises(NotImplementedError, match="levels"):
+        run(
+            monkeypatch,
+            world,
+            2,
+            False,
+            forwards,
+            coef,
+            None,
+            1.0,
+            norm,
+            levels=LOSSLESS_LEVELS,
+            switch_of=lambda r: {"level": r % 2, "log_s": 0},
+        )
+
+
+class FakePacer:
+    def __init__(self, mbit, backlog_ns=0):
+        self.mbit, self.rate = mbit, mbit * 1e6 / 8 / 1e9
+        self.backlog, self.calls = backlog_ns, []
+        self.sent_bytes = self.sends = self.delay_ns = 0
+
+    def backlog_ns(self, now_ns=None):
+        return self.backlog
+
+    def set_rate(self, mbit, burst_bytes=None):
+        self.calls.append((mbit, burst_bytes))
+        self.mbit, self.rate = mbit, mbit * 1e6 / 8 / 1e9
+
+
+def test_control_file_applies_from_the_next_layer(tmp_path):
+    """An edit of the control file applies to the next dispatch; a file that
+    does not parse keeps the last settings; mbit / burst reach the link
+    limit; the live report lines are written."""
+    control = tmp_path / "switch.json"
+    pacer = FakePacer(800.0)
+    switch = FormatSwitch(
+        ["bf16", "int8", "nvfp4"],
+        {"control": str(control), "log_s": 0, "log_path": str(tmp_path / "live")},
+        pacer,
+        0,
+    )
+    sizes = lambda: [100, 50, 30]  # noqa: E731
+    assert switch.choose(0, 0, sizes) == 0
+    control.write_text('{"level": "nvfp4"}')
+    assert switch.choose(1, 0, sizes) == 2
+    control.write_text('{"level": "int8", "layers": {"2": "bf16"}, "mbit": 400}')
+    assert [switch.choose(p, 0, sizes) for p in (2, 3)] == [0, 1]
+    assert pacer.calls == [(400.0, None)]
+    control.write_text('{"level": ')
+    assert switch.choose(3, 0, sizes) == 1
+    # A new step at position 0 of a stage seen before (step 0 ran above).
+    control.write_text('{"rule": "cycle_step"}')
+    assert [switch.choose(0, s, sizes) for s in (0, 1, 0)] == [1, 1, 2]
+    assert switch.step == 2
+    switch.log_ns = 1
+    switch.choose(1, 0, sizes)
+    lines = (tmp_path / "live.rank0.tsv").read_text().splitlines()
+    assert lines[0].startswith("t_ns\tstep\tlevel") and len(lines) == 2
+
+
+def test_layer_budget_picks_the_most_accurate_level_that_fits():
+    """layer_budget: the first level whose bytes leave the link within
+    target_ms after the backlog, else the last one."""
+    pacer = FakePacer(8.0)  # 1 byte per microsecond: 1,000 bytes per ms
+    switch = FormatSwitch(
+        ["bf16", "int8", "nvfp4"],
+        {"rule": "layer_budget", "target_ms": 1.0, "log_s": 0},
+        pacer,
+        0,
+    )
+    assert switch.choose(0, 0, lambda: [900, 500, 300]) == 0
+    assert switch.choose(1, 0, lambda: [1500, 900, 300]) == 1
+    pacer.backlog = 800_000  # 0.8 ms already queued
+    assert switch.choose(2, 0, lambda: [1500, 900, 300]) == 2
+    assert switch.choose(3, 0, lambda: [1500, 900, 400]) == 2
+    with pytest.raises(ValueError, match="link limit"):
+        FormatSwitch(["a", "b"], {"rule": "layer_budget", "target_ms": 1}, None, 0)
+
+
+def test_one_level_without_switch_keeps_the_old_notifications(monkeypatch):
+    """Without ``levels`` / ``switch`` nothing changes on the wire: the
+    dispatch notifications carry no level."""
+    world = 2
+    norm, coef, forwards = switching_world(29, world)
+    sent: list = []
+    original = P2pNixlAll2AllEngine._stamp
+
+    def stamp(self, peer, nbytes, notif):
+        sent.append(notif)
+        return original(self, peer, nbytes, notif)
+
+    monkeypatch.setattr(P2pNixlAll2AllEngine, "_stamp", stamp)
+    run(monkeypatch, world, 2, False, forwards, coef, "delta_fp32", 1.0, norm)
+    dispatch = [n for n in sent if n.startswith(b"d")]
+    assert dispatch and all(n.count(b":") == 2 for n in dispatch)
