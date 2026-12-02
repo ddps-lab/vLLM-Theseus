@@ -60,6 +60,11 @@ logger = logging.getLogger("vllm.distributed.device_communicators.p2p_nccl_all2a
 # =2 additionally runs sanity checks that synchronize with the device.
 _DEBUG = int(os.environ.get("VLLM_P2P_NCCL_DEBUG", "0") or 0)
 
+# VLLM_P2P_FUSED_PLAN=1: on CUDA, the plan of a dispatch with experts placed
+# contiguously and the sum of the returned partials run as one kernel each
+# (``p2p_plan_triton``) instead of a dozen small torch ops; same values.
+_FUSED_PLAN = os.environ.get("VLLM_P2P_FUSED_PLAN", "0") == "1"
+
 
 def _should_log(n: int) -> bool:
     return n < 8 or n % 64 == 0
@@ -103,6 +108,9 @@ class P2pAll2AllPlan:
     seq: int = 0
     # Host wait for the count copy, in ms (diagnostics).
     host_wait_ms: float = 0.0
+    # Fused plan only: packed row of every (rank, token) pair, -1 for none,
+    # int32 ``[world_size, num_tokens]``; the combine reads it.
+    inv: torch.Tensor | None = None
 
 
 @dataclass
@@ -113,6 +121,10 @@ class P2pAll2AllPendingPlan:
     num_tokens: int
     # argsort of the destination-major keys, length world_size * num_tokens.
     order: torch.Tensor
+    # Fused plan only: ``order % num_tokens`` (valid up to the number of rows
+    # sent) and the packed row of every (rank, token) pair.
+    perm: torch.Tensor | None = None
+    inv: torch.Tensor | None = None
 
 
 class P2pAll2AllEngine:
@@ -192,6 +204,14 @@ class P2pAll2AllEngine:
         self._empty_sends: dict[tuple, torch.Tensor] = {}
         self._zero_send_slots: set[int] = set()
         self._num_plans = 0
+        # VLLM_P2P_FUSED_PLAN (CUDA only); callers that pack rows read it too.
+        self.fused_plan = _FUSED_PLAN and self.device.type == "cuda"
+        if self.fused_plan:
+            logger.info(
+                "P2P all-to-all rank %d: fused plan, packing and combine "
+                "kernels (VLLM_P2P_FUSED_PLAN)",
+                rank,
+            )
         # mask_rows_past: per (slot, buffer address), how many leading rows
         # may still hold expert ids from an earlier dispatch.
         self._dirty_rows: dict[tuple[int, int], int] = {}
@@ -251,6 +271,27 @@ class P2pAll2AllEngine:
                 slot=slot, num_tokens=0, order=self._empty_order
             )
         self._zero_send_slots.discard(slot)
+
+        if (
+            self.fused_plan
+            and rank_of is None
+            and expert_owner is None
+            and self._expert_owner is None
+            and topk_ids.dim() == 2
+            and topk_ids.stride(1) == 1
+        ):
+            from vllm.distributed.device_communicators import p2p_plan_triton
+
+            order, perm, inv = p2p_plan_triton.plan(
+                topk_ids,
+                self.num_local_experts,
+                world,
+                self._count_buf(slot)[0],
+                self.max_tokens_per_rank,
+            )
+            return P2pAll2AllPendingPlan(
+                slot=slot, num_tokens=num_tokens, order=order, perm=perm, inv=inv
+            )
 
         # [theseus expert placement] per-pair ranks win over any table, a
         # per-call table over the engine's.
@@ -355,11 +396,16 @@ class P2pAll2AllEngine:
             # compute stream under dual batch overlap) and is read here on the
             # current one; keep its memory from being reused before that read.
             pending.order.record_stream(stream)
-        perm = (
-            pending.order[:num_send] % num_tokens
-            if num_tokens > 0
-            else self._empty_order
-        )
+            if pending.inv is not None:
+                pending.inv.record_stream(stream)
+        if pending.perm is not None:
+            perm = pending.perm[:num_send]
+        else:
+            perm = (
+                pending.order[:num_send] % num_tokens
+                if num_tokens > 0
+                else self._empty_order
+            )
         seq = self.next_plan_seq()
         plan = P2pAll2AllPlan(
             slot=pending.slot,
@@ -371,6 +417,7 @@ class P2pAll2AllEngine:
             perm=perm,
             seq=seq,
             host_wait_ms=host_wait_ms,
+            inv=pending.inv,
         )
         # DEBUG(p2p_nccl): only with VLLM_P2P_NCCL_DEBUG.
         if _DEBUG and _should_log(seq):
@@ -563,6 +610,13 @@ class P2pAll2AllEngine:
             raise ValueError(
                 f"out has {out.shape[0]} rows, plan has {plan.num_tokens}"
             )
+        if plan.inv is not None and back.is_contiguous() and out.is_contiguous():
+            from vllm.distributed.device_communicators import p2p_plan_triton
+
+            # inv was made on the stream that ran begin_plan.
+            plan.inv.record_stream(torch.cuda.current_stream(self.device))
+            p2p_plan_triton.combine(back, plan.inv, out)
+            return out
         acc = self._buffer(
             plan.slot, "acc", plan.num_tokens, tuple(back.shape[1:]), torch.float32
         )
