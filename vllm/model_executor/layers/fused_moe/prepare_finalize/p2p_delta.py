@@ -27,6 +27,14 @@ micro-batch (``P2pDeltaLayers``, ``deepseek_v2.py``); the MoE runner binds
 each prepare/finalize to its layer and routed scale. Settings:
 ``--additional-config '{"p2p_delta": {"delta_dispatch": {...}}}'``, checked
 by ``p2p_delta_configs``.
+
+[theseus p2p_nixl adaptive] With ``"levels": [...]`` (formats, most accurate
+first) and ``"switch": {...}`` in place of one format, every rank picks the
+level of each dispatch (``format_switch.FormatSwitch``: a rule, a control
+file a person edits while the server runs) and sends it in the dispatch
+notification; the receiver decodes in that level and returns the combine in
+it. A receiver takes one level per dispatch from all its peers (true with
+one peer, as in EP 2); mixed levels from several peers are refused.
 """
 
 from __future__ import annotations
@@ -40,13 +48,18 @@ import torch
 from torch import nn
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.distributed.device_communicators.format_switch import FormatSwitch
 from vllm.distributed.device_communicators.p2p_delta import (
     MAX_ATTENTION_RANKS,
+    SWITCH_KEY,
     AttentionDeltaState,
     CombineConfig,
     DeltaDispatchConfig,
     FFNDeltaState,
+    FormatLevel,
     PackedDispatch,
+    connector_extra_config_from_source,
+    format_levels,
 )
 from vllm.distributed.device_communicators.p2p_nccl_all2all import P2pAll2AllPlan
 from vllm.distributed.device_communicators.p2p_nixl_all2all import (
@@ -79,13 +92,32 @@ logger = init_logger(__name__)
 MAX_UBATCHES = 2
 
 
+def _extra(vllm_config: Any) -> dict[str, Any]:
+    return connector_extra_config_from_source(
+        getattr(vllm_config, "additional_config", None)
+    )
+
+
+def p2p_delta_levels(vllm_config: Any) -> list[FormatLevel]:
+    """[theseus p2p_nixl adaptive] The formats of ``vllm_config``: its
+    ``levels``, else the one level of ``delta_dispatch`` / ``combine``."""
+    return format_levels(_extra(vllm_config))
+
+
+def p2p_delta_switch(vllm_config: Any) -> dict[str, Any] | None:
+    """[theseus p2p_nixl adaptive] The ``switch`` settings (None: none)."""
+    return _extra(vllm_config).get(SWITCH_KEY)
+
+
 def p2p_delta_configs(vllm_config: Any) -> tuple[DeltaDispatchConfig, CombineConfig]:
-    """The delta dispatch and combine settings of ``vllm_config``; with delta
-    dispatch on, refuse what the aggregated path does not support."""
-    cfg = DeltaDispatchConfig.from_vllm_config(vllm_config)
-    combine = CombineConfig.from_vllm_config(vllm_config)
-    if combine.enabled and not cfg.enabled:
-        raise ValueError("p2p_delta: combine compression needs delta dispatch")
+    """The delta dispatch and combine settings of ``vllm_config`` (of its
+    first level); with delta dispatch on, refuse what the aggregated path
+    does not support."""
+    levels = p2p_delta_levels(vllm_config)
+    cfg, combine = levels[0].dispatch, levels[0].combine
+    for level in levels:
+        if level.combine.enabled and not level.dispatch.enabled:
+            raise ValueError("p2p_delta: combine compression needs delta dispatch")
     if not cfg.enabled:
         return cfg, combine
     parallel = vllm_config.parallel_config
@@ -115,12 +147,18 @@ def engine_delta_kwargs(vllm_config: Any, hidden_dim: int) -> dict[str, Any]:
     cfg, combine = p2p_delta_configs(vllm_config)
     if not cfg.enabled:
         return {}
+    levels = p2p_delta_levels(vllm_config)
     return {
-        "delta_row_bytes": cfg.max_row_bytes(hidden_dim),
-        "combine_row_bytes": (
-            combine.max_row_bytes(hidden_dim) if combine.enabled else 0
+        "delta_row_bytes": max(lv.dispatch.max_row_bytes(hidden_dim) for lv in levels),
+        "combine_row_bytes": max(
+            (
+                lv.combine.max_row_bytes(hidden_dim)
+                for lv in levels
+                if lv.combine.enabled
+            ),
+            default=0,
         ),
-        "settings": repr((cfg, combine)),
+        "settings": repr((cfg, combine) if len(levels) == 1 else levels),
     }
 
 
@@ -189,6 +227,7 @@ class OwnRowsFFNDeltaState(FFNDeltaState):
         own_tokens: torch.Tensor,
         out_rows: int,
         dtype: torch.dtype,
+        level: int = 0,
     ) -> torch.Tensor:
         """``decode`` with the rows ``src[own_tokens]`` (``h'``, or ``x`` when
         the mode sends ``x``) after the received ones: as they are in the x
@@ -197,7 +236,7 @@ class OwnRowsFFNDeltaState(FFNDeltaState):
         it (``FFNDeltaState._buffer``) for the received rows."""
         own = int(own_tokens.shape[0])
         if self.cfg.sends_x:
-            x = self.decode(layer_idx, stage, data, norm_into, out_rows, dtype)
+            x = self.decode(layer_idx, stage, data, norm_into, out_rows, dtype, level)
             num_in = int(self._rows[stage].shape[0])
             if own:
                 torch.index_select(src, 0, own_tokens, out=x[num_in : num_in + own])
@@ -214,7 +253,7 @@ class OwnRowsFFNDeltaState(FFNDeltaState):
             norm_into(xbuf[: num_in + own], h[: num_in + own])
             normed.append(num_in)
 
-        x = self.decode(layer_idx, stage, data, norm_with_own, out_rows, dtype)
+        x = self.decode(layer_idx, stage, data, norm_with_own, out_rows, dtype, level)
         if not normed and own:
             # No received rows: decode returned before the norm.
             torch.index_select(src, 0, own_tokens, out=h[:own])
@@ -236,6 +275,8 @@ class P2pDeltaRank:
         max_tokens: int,
         world_size: int,
         rank: int,
+        levels: list[FormatLevel] | None = None,
+        switch: FormatSwitch | None = None,
     ) -> None:
         if world_size > MAX_ATTENTION_RANKS:
             raise NotImplementedError(
@@ -245,8 +286,16 @@ class P2pDeltaRank:
         self.cfg, self.combine, self.layers = cfg, combine, layers
         self.hidden, self.max_tokens = hidden, max_tokens
         self.world_size, self.rank = world_size, rank
-        # The smallest and largest row of the mode, in bytes.
-        self.row_bytes = (cfg.min_row_bytes(hidden), cfg.max_row_bytes(hidden))
+        # [theseus p2p_nixl adaptive] the formats (level 0: cfg / combine)
+        # and what picks each dispatch's level (None: always level 0).
+        self.levels = levels or [FormatLevel(cfg.mode, cfg, combine)]
+        self.switch = switch
+        # Per level, the smallest and largest row, in bytes.
+        self.level_row_bytes = [
+            (lv.dispatch.min_row_bytes(hidden), lv.dispatch.max_row_bytes(hidden))
+            for lv in self.levels
+        ]
+        self.row_bytes = self.level_row_bytes[0]
         self.routed_scale: float | None = None
         self._bound: set[int] = set()
         self._attn: AttentionDeltaState | None = None
@@ -284,6 +333,7 @@ class P2pDeltaRank:
                 self.max_tokens,
                 self.hidden,
                 self.combine,
+                self.levels,
             )
             self._ffn = OwnRowsFFNDeltaState(
                 self.cfg,
@@ -293,6 +343,7 @@ class P2pDeltaRank:
                 self.world_size,
                 self.max_tokens,
                 self.combine,
+                self.levels,
             )
         return self._attn, self._ffn
 
@@ -310,6 +361,16 @@ def p2p_delta_rank(engine: Any, vllm_config: Any, hidden: int) -> P2pDeltaRank |
     rank = _RANKS.get(engine)
     if rank is None:
         cfg, combine = p2p_delta_configs(vllm_config)
+        levels = p2p_delta_levels(vllm_config)
+        settings = p2p_delta_switch(vllm_config)
+        switch = None
+        if settings is not None or len(levels) > 1:
+            switch = FormatSwitch(
+                [lv.name for lv in levels],
+                settings,
+                getattr(engine, "_pacer", None),
+                engine.rank,
+            )
         rank = P2pDeltaRank(
             cfg,
             combine,
@@ -318,6 +379,8 @@ def p2p_delta_rank(engine: Any, vllm_config: Any, hidden: int) -> P2pDeltaRank |
             engine.max_tokens_per_rank,
             engine.world_size,
             engine.rank,
+            levels,
+            switch,
         )
         _RANKS[engine] = rank
         # The run's record that delta dispatch is on, with which settings.
@@ -329,6 +392,13 @@ def p2p_delta_rank(engine: Any, vllm_config: Any, hidden: int) -> P2pDeltaRank |
             combine,
             engine.max_tokens_per_rank,
         )
+        if switch is not None:
+            logger.info(
+                "p2p_delta EP rank %d: format levels %s, switch %s",
+                engine.rank,
+                levels,
+                settings,
+            )
     return rank
 
 
@@ -375,15 +445,34 @@ class P2pDeltaPrepareAndFinalize(P2pNcclPrepareAndFinalize):
         self.layer_idx = int(runner.layer_id)
         self.delta.bind(self.layer_idx, float(runner.routed_scaling_factor))
 
-    def _check_sizes(self, info: list[tuple[int, int]]) -> None:
+    def _check_sizes(self, info: list[tuple[int, int]], level: int = 0) -> None:
         """Each peer's bytes fit its rows' formats (a host check)."""
-        low, high = self.delta.row_bytes
+        low, high = self.delta.level_row_bytes[level]
         for peer, (count, size) in enumerate(info):
             if peer != self.rank and not count * low <= size <= count * high:
                 raise RuntimeError(
                     f"p2p_delta: {count} rows of {size} bytes from rank {peer} "
-                    f"cannot be {self.delta.cfg.mode} rows"
+                    f"cannot be {self.delta.levels[level].name} rows"
                 )
+
+    def _received_level(self, slot: int, info: list[tuple[int, int]]) -> int:
+        """[theseus p2p_nixl adaptive] The level of the rows received for
+        ``slot`` (one for all peers that sent rows)."""
+        given = self.nixl.delta_received_levels(slot)
+        levels = {
+            given[p] or 0
+            for p, (count, _) in enumerate(info)
+            if p != self.rank and count
+        }
+        if len(levels) > 1:
+            raise NotImplementedError(
+                f"p2p_delta: rows of one dispatch in levels {sorted(levels)} "
+                "from several ranks"
+            )
+        level = levels.pop() if levels else 0
+        if level >= len(self.delta.levels):
+            raise RuntimeError(f"p2p_delta: a peer sent level {level}")
+        return level
 
     # --------------------------------------------------------------- prepare
     def prepare_async(
@@ -447,8 +536,13 @@ class P2pDeltaPrepareAndFinalize(P2pNcclPrepareAndFinalize):
             remote = torch.cat((order[:start], order[end : plan.num_send]))
             tokens = torch.cat((perm[:start], perm[end:]))
         fixed = self._fixed_launch_ok()
+        level = 0
+        if delta.switch is not None:
+            level = delta.switch.choose(
+                attn.layers.position(layer), slot, lambda: attn.level_bytes(layer, num)
+            )
         with _profile_range(f"p2p_delta.encode[{slot}]"):
-            packed = attn.prepare(layer, slot, remote, num_tokens)
+            packed = attn.prepare(layer, slot, remote, num_tokens, level)
             if packed.totals is not None:
                 # Rows of several sizes: the byte totals reach host memory
                 # once the stream gets here.
@@ -460,7 +554,11 @@ class P2pDeltaPrepareAndFinalize(P2pNcclPrepareAndFinalize):
                 torch.index_select(topk_ids, 0, tokens, out=out_ids[:num])
                 torch.index_select(topk_weights, 0, tokens, out=out_weights[:num])
         recv_bytes, recv_words, recv_ids, recv_weights = engine.dispatch_delta(
-            plan, counts, nbytes, min_rows=self._fixed_rows if fixed else 0
+            plan,
+            counts,
+            nbytes,
+            min_rows=self._fixed_rows if fixed else 0,
+            level=None if delta.switch is None else level,
         )
         self._rounds[slot] = _Round(plan, packed, own, start)
         dbo_switch_to_compute_sync()
@@ -470,7 +568,8 @@ class P2pDeltaPrepareAndFinalize(P2pNcclPrepareAndFinalize):
             num_recv = plan.num_recv
             assert num_recv is not None
             num_in = num_recv - own
-            self._check_sizes(info)
+            recv_level = self._received_level(slot, info)
+            self._check_sizes(info, recv_level)
             total = sum(size for _, size in info)
             if fixed:
                 ids, weights = recv_ids, recv_weights
@@ -494,6 +593,7 @@ class P2pDeltaPrepareAndFinalize(P2pNcclPrepareAndFinalize):
                     own_tokens,
                     out_rows=int(ids.shape[0]),
                     dtype=a1.dtype,
+                    level=recv_level,
                 )
             if fixed:
                 # Fixed-size launch: the rows past num_recv get expert id -1
@@ -546,9 +646,10 @@ class P2pDeltaPrepareAndFinalize(P2pNcclPrepareAndFinalize):
         # The peers' rows' partial sums (compressed with combine compression)
         # into their states, on the stream the next layer's decode runs on.
         ffn.after_experts(slot, partial)
-        compressed, row_bytes = None, 0
-        if self.delta.combine.enabled:
-            row_bytes = ffn.combine_row_bytes(slot)
+        compressed = None
+        # The peers' rows go back in the level they were sent with.
+        row_bytes = ffn.combine_row_bytes(slot)
+        if row_bytes:
             compressed = ffn.combine_bytes(slot, num_recv - r.own)
         dbo_yield_and_switch_from_compute_to_comm()
         back = self.nixl.delta_combine_send(plan, partial, r.own, compressed, row_bytes)
@@ -556,14 +657,18 @@ class P2pDeltaPrepareAndFinalize(P2pNcclPrepareAndFinalize):
 
         def receiver() -> None:
             dbo_switch_to_comm()
-            data = self.nixl.delta_combine_wait(plan)
+            # This rank's rows come back in the level it sent them with.
+            pos, level = r.packed.layer_pos, r.packed.level
+            data = self.nixl.delta_combine_wait(
+                plan, attn.combine_row_bytes(pos, level)
+            )
             # Each peer's returned partial sums into its states; the own
             # block between them (rows to this rank) has none.
             num = plan.num_send - r.own
             if data is not None:
                 # Compressed: rebuilt in fp32, into the states as they are and
                 # around the own block in the model dtype.
-                partials = attn.decode_combine(slot, data, num, r.packed.layer_pos)
+                partials = attn.decode_combine(slot, data, num, pos, level)
                 attn.after_combine(r.packed, num, partials)
                 if r.start:
                     back[: r.start].copy_(partials[: r.start])
@@ -592,5 +697,7 @@ __all__ = [
     "norm_from_residual",
     "p2p_delta_configs",
     "p2p_delta_layers",
+    "p2p_delta_levels",
     "p2p_delta_rank",
+    "p2p_delta_switch",
 ]
