@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
+import os
 import pickle
 import sys
 import threading
@@ -481,8 +482,17 @@ class MessageQueue:
 
             self.remote_socket = None
             assert isinstance(handle.local_notify_addr, str)
+            if "VLLM_SHM_BUSY_LOOP_S" in os.environ:
+                logger.info_once(
+                    "Shared memory queue readers spin for %.3f s after a read "
+                    "(VLLM_SHM_BUSY_LOOP_S)",
+                    envs.VLLM_SHM_BUSY_LOOP_S,
+                )
             self._spin_condition = SpinCondition(
-                is_reader=True, context=context, notify_address=handle.local_notify_addr
+                is_reader=True,
+                context=context,
+                notify_address=handle.local_notify_addr,
+                busy_loop_s=envs.VLLM_SHM_BUSY_LOOP_S,
             )
         else:
             self.buffer = None  # type: ignore
