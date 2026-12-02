@@ -102,12 +102,13 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
+from . import link_pacer
 from .p2p_nccl_all2all import (
     P2pAll2AllEngine,
     P2pAll2AllPendingPlan,
@@ -214,6 +215,10 @@ XFER_IN_FLIGHT = "PROC"
 XFER_DONE = "DONE"
 XFER_FAILED = "ERR"
 XFER_QUEUED = "QUEUED"
+
+
+# [theseus p2p_nixl] Prefix of the software link limit's settings (link_pacer).
+PACE_ENV_PREFIX = "VLLM_P2P_NIXL"
 
 
 def _agent_name(rank: int) -> str:
@@ -494,6 +499,16 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         self._delta_keys = [*hidden_keys, *routing_keys] if delta_row_bytes else []
         # slot -> its views of the delta pack buffers (delta_packs).
         self._delta_pack_views: dict[int, tuple[torch.Tensor, ...]] = {}
+        # [theseus p2p_nixl] Software link limit and transfer log
+        # (link_pacer; VLLM_P2P_NIXL_PACE_MBIT / _PACE_BURST / _XFERLOG, set
+        # on every rank), off unless their settings are given. With the limit
+        # on: stamped notifications that are not due yet, as (arrival ns, peer
+        # agent name, notification).
+        self._pacer = link_pacer.pacer_from_env(PACE_ENV_PREFIX)
+        self._xferlog = link_pacer.log_from_env(PACE_ENV_PREFIX, f"rank{self.rank}")
+        self._held_notifs: list[tuple[int, str, bytes]] | None = (
+            [] if self._pacer is not None else None
+        )
         self._register_agents()
         logger.info(
             "p2p_nixl engine rank %d: defer_combine=%s serial_writes=%s "
@@ -648,7 +663,13 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         """Post ``write`` now, or queue it behind the WRITE in flight to its
         peer when ``VLLM_P2P_NIXL_SERIAL_WRITES`` is on. Either way it stays
         in ``_writes`` of its slot until it is seen complete, so the waits on
-        a slot cover a queued WRITE as well."""
+        a slot cover a queued WRITE as well. [theseus p2p_nixl] The link limit
+        counts the WRITE's bytes when it is issued here, queued or not."""
+        stamped = self._stamp(
+            write.peer, sum(size for _, size, _ in write.src), write.notif
+        )
+        if stamped is not write.notif:
+            write = replace(write, notif=stamped)
         if _SERIAL_WRITES and write.peer in self._active_write:
             self._queued_writes.setdefault(write.peer, deque()).append(write)
             self._writes.setdefault(write.slot, []).append(write)
@@ -806,13 +827,53 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         else:
             self._pending_posts.append(_PendingPost(slot, ready, post))
 
+    def _stamp(self, peer: int, nbytes: int, notif: bytes) -> bytes:
+        """[theseus p2p_nixl] ``notif`` as sent with ``nbytes`` to ``peer``:
+        with the link limit on, stamped with its arrival time over the limited
+        link. Logs the transfer when the transfer log is on."""
+        pacer = self.__dict__.get("_pacer")
+        xferlog = self.__dict__.get("_xferlog")
+        if pacer is None and xferlog is None:
+            return notif
+        now = time.monotonic_ns()
+        arrival = now if pacer is None else pacer.arrival_ns(nbytes, now)
+        if xferlog is not None:
+            xferlog.add("S", now, arrival, peer, nbytes, notif)
+        return notif if pacer is None else link_pacer.stamp(notif, arrival)
+
     def _collect_notifs(self) -> None:
+        """Move the new notifications into ``_notifs``. [theseus p2p_nixl]
+        With the link limit on, a stamped notification goes in only once its
+        arrival time has come (until then its rows count as still on the
+        link)."""
+        held = self.__dict__.get("_held_notifs")
+        xferlog = self.__dict__.get("_xferlog")
         with self._lock:
             new = self.agent.get_new_notifs()
         for name, notifs in new.items():
             for notif in notifs:
                 _mark(f"p2p_nixl.notif_in[{notif.decode()}:{name}]")
-            self._notifs.setdefault(name, []).extend(notifs)
+            if held is None and xferlog is None:
+                self._notifs.setdefault(name, []).extend(notifs)
+                continue
+            for notif in notifs:
+                body, arrival = link_pacer.split(notif)
+                if held is not None and arrival is not None:
+                    held.append((arrival, name, body))
+                    continue
+                if xferlog is not None:
+                    now = time.monotonic_ns()
+                    xferlog.add("R", now, now, name, 0, body)
+                self._notifs.setdefault(name, []).append(body)
+        if held:
+            now = time.monotonic_ns()
+            due = [item for item in held if item[0] <= now]
+            if due:
+                held[:] = [item for item in held if item[0] > now]
+                for arrival, name, body in due:
+                    if xferlog is not None:
+                        xferlog.add("R", now, arrival, name, 0, body)
+                    self._notifs.setdefault(name, []).append(body)
 
     def _wait_notifs(self, expected: dict[int, bytes]) -> None:
         """Wait for ``expected[peer]`` from every listed peer."""
@@ -906,7 +967,9 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
                 self._write(slot, peer, local, count, tagged)
             elif kind == "d":
                 tagged = notif + b":0"
-                self.agent.send_notif(self._peer_agents[peer], tagged)
+                self.agent.send_notif(
+                    self._peer_agents[peer], self._stamp(peer, 0, tagged)
+                )
                 _mark(f"p2p_nixl.write_post[{slot}:{tagged.decode()}:{peer}]")
             offset += count
 
@@ -1197,7 +1260,9 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
                         )
                     self._write_spans(slot, peer, spans, notif)
                 else:
-                    self.agent.send_notif(self._peer_agents[peer], notif)
+                    self.agent.send_notif(
+                        self._peer_agents[peer], self._stamp(peer, 0, notif)
+                    )
                     _mark(f"p2p_nixl.write_post[{slot}:{notif.decode()}:{peer}]")
                 row += count
                 offset += size
