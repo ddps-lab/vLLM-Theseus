@@ -101,7 +101,7 @@ logger = init_logger(__name__)
 # and with the ``slo`` policy:
 #   kind 6: a = bytes the step needed for the TTFT deadlines, b = bytes it
 #           posted, c = steps so far whose deadlines needed more than the
-#           TPOT slack
+#           TPOT slack (counted once the step time is measured)
 #   kind 7: a = step time in use (us), b = bytes the TPOT slack allowed beyond
 #           the idle time, c = requests whose last piece was posted after
 #           their deadline so far

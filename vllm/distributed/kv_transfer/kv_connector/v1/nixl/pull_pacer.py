@@ -542,7 +542,8 @@ class PullPacer:
         if extra <= 0:
             return room_bytes
         if extra > self._extra_left:
-            if not self._conflict_counted:
+            # Until the step time is measured there is no slack to compare.
+            if not self._conflict_counted and len(self._steps) >= _STEP_SAMPLES_MIN:
                 self._conflict_counted = True
                 self.conflicts += 1
             if self.cfg.on_conflict == "tpot":
