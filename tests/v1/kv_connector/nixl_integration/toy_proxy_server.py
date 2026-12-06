@@ -5,6 +5,7 @@ import argparse
 import itertools
 import logging
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 
@@ -218,6 +219,8 @@ async def stream_service_response(
 
 async def _handle_completions(api: str, request: Request):
     try:
+        # [theseus plan21] The request's TTFT starts here.
+        start = time.monotonic()
         req_data = await request.json()
         request_id = str(uuid.uuid4())
 
@@ -234,6 +237,9 @@ async def _handle_completions(api: str, request: Request):
         await response.aclose()  # CRITICAL: Release connection back to pool
         kv_transfer_params = response_json.get("kv_transfer_params", {})
         if kv_transfer_params:
+            # [theseus plan21] Time spent before the decode, for the paced
+            # pull's TTFT deadline (one clock: no clock sync between nodes).
+            kv_transfer_params["ttft_elapsed_s"] = time.monotonic() - start
             req_data["kv_transfer_params"] = kv_transfer_params
 
         # Get the next decode client in round-robin fashion

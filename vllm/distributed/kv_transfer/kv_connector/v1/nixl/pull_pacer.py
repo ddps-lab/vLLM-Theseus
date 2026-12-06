@@ -47,6 +47,28 @@ The step gives two more places and a deadline:
 The rate at which KV arrives is measured from the finished pieces
 (``note_done``), starting from ``VLLM_NIXL_KV_PULL_PACE_GBPS``.
 
+[theseus plan21] ``slo``: the pieces of ``gap`` (the same receives, the same
+small pieces while waiting, the same quiet windows), with the amount of a step
+set by the SLOs instead of by the age of a request:
+
+* At least what the TTFT deadlines need. A request's deadline is the start of
+  its TTFT (``ttft_start``: the decode's arrival time less the time the router
+  reports it spent before) plus ``VLLM_NIXL_KV_PULL_PACE_TTFT_MS``, less one
+  step for the first token. Requests are served earliest deadline first, and
+  the step takes the largest of (KV of the requests up to a deadline) / (steps
+  left before it).
+* What fits in the idle time anyway (the ``gap`` pieces) is always taken.
+* Beyond that, a step may take what the TPOT slack carries: the measured step
+  time below ``VLLM_NIXL_KV_PULL_PACE_TPOT_MS``, at the arrival rate. A
+  deadline that needs more is a conflict: by default the deadline wins
+  (``VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT=ttft``), with ``tpot`` the slack caps
+  it and the request may miss its deadline.
+
+So with room in the TTFT the KV only takes the idle time, and a request close
+to its deadline takes the TPOT slack. Nothing is fixed in advance: the step
+time, the idle time and the rate are the measured ones. ``late_steps`` and
+``max_steps`` do not apply.
+
 Policies for comparison: ``fixed:<bytes>`` posts that many bytes at every
 receive; ``ratio:<fraction>[:<every>]`` posts that fraction of the request's
 KV at every ``<every>``-th receive (a fixed share per layer). Neither looks at
@@ -66,6 +88,9 @@ class PendingRead(Protocol):
     request_id: str
     total_bytes: int
     remaining_bytes: int
+    # ``slo``: wall-clock time (time.time) at which the request's TTFT started,
+    # None when unknown (taken as the time it is handed to the pacer).
+    ttft_start: float | None
 
     def post(self, max_bytes: int) -> tuple[Any | None, int]:
         """Post up to ``max_bytes``; returns (handle in flight, bytes posted)."""
@@ -79,8 +104,12 @@ def _env_float(name: str, default: float) -> float:
 class PacerConfig:
     """``VLLM_NIXL_KV_PULL_PACE`` and its companions.
 
-    * ``VLLM_NIXL_KV_PULL_PACE``: unset (off), ``gap``, ``fixed:<bytes>`` or
-      ``ratio:<fraction>[:<every>]``.
+    * ``VLLM_NIXL_KV_PULL_PACE``: unset (off), ``gap``, ``slo``,
+      ``fixed:<bytes>`` or ``ratio:<fraction>[:<every>]``.
+    * ``VLLM_NIXL_KV_PULL_PACE_TTFT_MS``, ``VLLM_NIXL_KV_PULL_PACE_TPOT_MS``
+      (``slo``, required): the SLOs.
+    * ``VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT`` (``ttft``): which SLO wins when a
+      deadline needs more than the TPOT slack carries (``ttft`` or ``tpot``).
     * ``VLLM_NIXL_KV_PULL_PACE_GBPS`` (1.0): inbound rate assumed until pieces
       have been measured.
     * ``VLLM_NIXL_KV_PULL_PACE_MARGIN_US`` (200): left free at the end of the
@@ -107,9 +136,19 @@ class PacerConfig:
         small_bytes: int = 96 * 1024,
         late_steps: int = 2,
         max_steps: int = 8,
+        ttft_s: float = 0.0,
+        tpot_s: float = 0.0,
+        on_conflict: str = "ttft",
     ) -> None:
-        if policy not in ("gap", "fixed", "ratio"):
+        if policy not in ("gap", "slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
+        if policy == "slo" and (ttft_s <= 0 or tpot_s <= 0):
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE=slo needs VLLM_NIXL_KV_PULL_PACE_TTFT_MS "
+                "and VLLM_NIXL_KV_PULL_PACE_TPOT_MS > 0"
+            )
+        if on_conflict not in ("ttft", "tpot"):
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT must be ttft or tpot")
         if policy == "fixed" and fixed_bytes <= 0:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE=fixed:<bytes> needs bytes > 0")
         if policy == "ratio" and not 0 < ratio <= 1:
@@ -126,6 +165,14 @@ class PacerConfig:
         self.small_bytes = small_bytes
         self.late_steps = late_steps
         self.max_steps = max_steps
+        self.ttft_s = ttft_s
+        self.tpot_s = tpot_s
+        self.on_conflict = on_conflict
+
+    @property
+    def paced_in_gaps(self) -> bool:
+        """Whether pieces follow the receives and the waits (``gap``, ``slo``)."""
+        return self.policy in ("gap", "slo")
 
     @classmethod
     def from_env(cls) -> "PacerConfig | None":
@@ -145,11 +192,16 @@ class PacerConfig:
             small_bytes=int(_env_float(prefix + "SMALL_KB", 96) * 1024),
             late_steps=int(_env_float(prefix + "LATE_STEPS", 2)),
             max_steps=int(_env_float(prefix + "MAX_STEPS", 8)),
+            ttft_s=_env_float(prefix + "TTFT_MS", 0) * 1e-3,
+            tpot_s=_env_float(prefix + "TPOT_MS", 0) * 1e-3,
+            on_conflict=os.environ.get(prefix + "ON_CONFLICT", "ttft"),
         )
 
 
 # A finished piece of at least this size is a sample of the arrival rate.
 _RATE_MIN_BYTES = 256 * 1024
+# slo: step times needed before the measured one replaces the TPOT SLO.
+_STEP_SAMPLES_MIN = 4
 # Seconds between two looks at the piece in flight while waiting.
 _POLL_EVERY_S = 50e-6
 
@@ -162,6 +214,8 @@ class PullPacer:
         in_flight: Whether a handle returned by ``PendingRead.post`` is still
             being transferred.
         clock: Monotonic seconds (replaced in tests).
+        wall_clock: Wall-clock seconds, the clock of ``PendingRead.ttft_start``
+            (replaced in tests).
     """
 
     def __init__(
@@ -169,10 +223,12 @@ class PullPacer:
         config: PacerConfig,
         in_flight: Callable[[Any], bool],
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self.cfg = config
         self._in_flight = in_flight
         self._clock = clock
+        self._wall = wall_clock
         self._reads: deque[PendingRead] = deque()
         self._age: dict[str, int] = {}
         self._flying: list[Any] = []
@@ -201,19 +257,52 @@ class PullPacer:
         self._rates: deque[float] = deque(maxlen=32)
         self._prev_last_gap_t: float | None = None
         self._boundary_quiet = False
+        # slo: when each request's KV is due (clock seconds), the measured
+        # times between two steps with receives, and what the current step
+        # needs, has posted and may still take beyond the idle time.
+        self._deadline: dict[str, float] = {}
+        self._steps: deque[float] = deque(maxlen=32)
+        self._last_begin: float | None = None
+        self._last_had_gaps = False
+        self._need = 0.0
+        self._step_posted = 0
+        self._extra_left = 0.0
+        self._extra_at_begin = 0.0
+        self._conflict_counted = False
         # Counters for the log.
         self.pieces = 0
         self.posted_bytes = 0
         self.late = 0
         self.flushes = 0
+        self.conflicts = 0
+        self.missed = 0
 
     # -- queue -------------------------------------------------------------
 
     def add(self, read: PendingRead) -> None:
-        self._reads.append(read)
+        if self.cfg.policy == "slo":
+            self._add_by_deadline(read)
+        else:
+            self._reads.append(read)
         self._age.setdefault(read.request_id, 0)
         total = self._totals.get(read.request_id, 0) + read.total_bytes
         self._totals[read.request_id] = total
+
+    def _add_by_deadline(self, read: PendingRead) -> None:
+        """slo: queue ``read`` after every read due no later than it."""
+        request_id = read.request_id
+        if request_id not in self._deadline:
+            start = getattr(read, "ttft_start", None)
+            left = self.cfg.ttft_s
+            if start is not None:
+                left += start - self._wall()
+            # The first token needs one more step once the KV is in.
+            self._deadline[request_id] = self._clock() + left - self.step_time
+        due = self._deadline[request_id]
+        at = len(self._reads)
+        while at and self._deadline.get(self._reads[at - 1].request_id, due) > due:
+            at -= 1
+        self._reads.insert(at, read)
 
     def pending(self, request_id: str) -> bool:
         return any(r.request_id == request_id for r in self._reads)
@@ -222,12 +311,38 @@ class PullPacer:
         self._reads = deque(r for r in self._reads if r.request_id != request_id)
         self._age.pop(request_id, None)
         self._totals.pop(request_id, None)
+        self._deadline.pop(request_id, None)
 
     def clear(self) -> None:
         self._reads.clear()
         self._age.clear()
         self._totals.clear()
         self._flying.clear()
+        self._deadline.clear()
+
+    @property
+    def step_time(self) -> float:
+        """Seconds between two steps with receives (median of the recent
+        ones; the TPOT SLO until there are a few)."""
+        if len(self._steps) < _STEP_SAMPLES_MIN:
+            return self.cfg.tpot_s
+        ordered = sorted(self._steps)
+        return ordered[len(ordered) // 2]
+
+    @property
+    def step_need(self) -> int:
+        """slo: bytes the current step needs for the deadlines."""
+        return int(self._need)
+
+    @property
+    def step_posted(self) -> int:
+        """Bytes posted since the current step began."""
+        return self._step_posted
+
+    @property
+    def step_extra(self) -> int:
+        """slo: bytes the current step began with beyond the idle time."""
+        return int(self._extra_at_begin)
 
     @property
     def waiting_bytes(self) -> int:
@@ -246,13 +361,38 @@ class PullPacer:
     # -- step structure ----------------------------------------------------
 
     def on_step_begin(self) -> None:
-        self._step_t0 = self._clock()
+        now = self._clock()
+        self._step_posted = 0
+        if self._last_begin is not None and self._last_had_gaps:
+            self._steps.append(now - self._last_begin)
+        self._last_begin = now
+        self._step_t0 = now
         self._gap_t = None
         self._gap_i = 0
         self._waiting = False
         self._quota = None
-        if self._reads and self.cfg.policy == "gap" and not self._busy(late=False):
-            self._boundary_piece(_low(self._first_gaps))
+        if self.cfg.policy == "slo":
+            self._plan_step(now)
+        if self._reads and self.cfg.paced_in_gaps and not self._busy(late=False):
+            # Every receive of the step is still ahead of this piece.
+            self._boundary_piece(_low(self._first_gaps), self._gaps_per_step + 1)
+
+    def _plan_step(self, now: float) -> None:
+        """slo: what this step needs for the deadlines (requests in deadline
+        order: the most that the KV up to a deadline needs per step left
+        before it) and what it may take beyond the idle time."""
+        step = self.step_time
+        self._step_posted = 0
+        self._conflict_counted = False
+        self._extra_left = max(self.cfg.tpot_s - step, 0.0) * self.rate
+        self._extra_at_begin = self._extra_left
+        need = 0.0
+        upto = 0
+        for read in self._reads:
+            upto += read.remaining_bytes
+            due = self._deadline.get(read.request_id, now)
+            need = max(need, upto / max(int((due - now) / step), 1))
+        self._need = need
 
     def on_gap(self, inbound_bytes: int) -> None:
         now = self._clock()
@@ -281,7 +421,7 @@ class PullPacer:
         # late, and nothing is added to it.
         ahead = 0.0
         if self._busy():
-            if not self._flying_small or cfg.policy != "gap" or last:
+            if not self._flying_small or not cfg.paced_in_gaps or last:
                 return
             ahead = cfg.small_bytes / self.rate
         if cfg.policy == "fixed":
@@ -290,22 +430,28 @@ class PullPacer:
             if self._gap_i % cfg.every == 0:
                 self._post(cfg.ratio * self._totals[self._reads[0].request_id])
         elif last:
-            self._boundary_piece(_low(self._boundaries))
+            self._boundary_piece(_low(self._boundaries), 1)
         else:
             # Spread over the receives left in the step (in pieces no smaller
             # than those posted while waiting); a step that cannot carry it
             # all never reaches the quota.
+            left = 1
             if self._gaps_per_step:
                 left = max(self._gaps_per_step - self._gap_i, 1)
                 self._quota = max(self.waiting_bytes / left, 64 * 1024)
             own = _low(self._own)
-            if own is None:
+            if own is None and cfg.policy != "slo":
                 return
-            wait = _low(self._waits) or 0.0
-            room = own + cfg.wait_share * wait - cfg.margin_s - ahead
-            room -= self._inbound / self.rate
+            room = 0.0
+            if own is not None:
+                wait = _low(self._waits) or 0.0
+                room = own + cfg.wait_share * wait - cfg.margin_s - ahead
+                room -= self._inbound / self.rate
             head = self._reads[0].request_id
-            if self._quota and self._age.get(head, 0) >= cfg.late_steps:
+            if cfg.policy == "slo":
+                # This receive and the ones after it share what is still due.
+                self._take(self._slo_amount(room * self.rate, left + 1))
+            elif self._quota and self._age.get(head, 0) >= cfg.late_steps:
                 # Waited long enough: the even share, whatever the room.
                 self._take(self._quota)
             else:
@@ -322,7 +468,7 @@ class PullPacer:
     def on_poll(self) -> None:
         if not self._waiting:
             return
-        if not self._reads or self.cfg.policy != "gap":
+        if not self._reads or not self.cfg.paced_in_gaps:
             self._waiting = False
             return
         now = self._clock()
@@ -344,10 +490,14 @@ class PullPacer:
         elif self._reads:
             # Nothing was received in this step: nothing to protect.
             self.flush()
+        self._last_had_gaps = self._gap_i > 0
         for request_id in {r.request_id for r in self._reads}:
             self._age[request_id] = self._age.get(request_id, 0) + 1
-        while self._reads and self._age.get(self._reads[0].request_id, 0) >= (
-            self.cfg.max_steps
+        # slo: the deadlines bound the wait instead.
+        while (
+            self.cfg.policy != "slo"
+            and self._reads
+            and self._age.get(self._reads[0].request_id, 0) >= self.cfg.max_steps
         ):
             self.flush(self._reads[0].request_id)
         self._gap_i = 0
@@ -368,13 +518,40 @@ class PullPacer:
 
     # -- posting -----------------------------------------------------------
 
-    def _boundary_piece(self, window: float | None) -> None:
-        """A piece for the quiet window around a step boundary."""
-        if window is None:
+    def _boundary_piece(self, window: float | None, receives_left: int) -> None:
+        """A piece for the quiet window around a step boundary, with
+        ``receives_left`` receives of the step still ahead of it."""
+        room = 0.0
+        if window is not None:
+            room = window - 2 * self.cfg.margin_s - self._inbound / self.rate
+        elif self.cfg.policy != "slo":
             return
-        room = window - 2 * self.cfg.margin_s - self._inbound / self.rate
-        if self._post(room * self.rate):
+        nbytes = room * self.rate
+        if self.cfg.policy == "slo":
+            nbytes = self._slo_amount(nbytes, receives_left)
+        if self._post(nbytes):
             self._boundary_quiet = False
+
+    def _slo_amount(self, room_bytes: float, receives_left: int) -> float:
+        """slo: what a piece takes: the idle room, or more when the deadlines
+        need it (an even share of what the step still owes over the receives
+        left), the excess within the TPOT slack unless the TTFT wins."""
+        room_bytes = max(room_bytes, 0.0)
+        share = max(self._need - self._step_posted, 0.0) / max(receives_left, 1)
+        extra = share - room_bytes
+        if extra <= 0:
+            return room_bytes
+        if extra > self._extra_left:
+            if not self._conflict_counted:
+                self._conflict_counted = True
+                self.conflicts += 1
+            if self.cfg.on_conflict == "tpot":
+                extra = self._extra_left
+        self._extra_left = max(self._extra_left - extra, 0.0)
+        amount = room_bytes + extra
+        if self._quota is not None:
+            self._quota = max(self._quota, amount)
+        return amount
 
     def _take(self, nbytes: float) -> None:
         """Post up to ``nbytes``, within what this gap may still take."""
@@ -412,8 +589,12 @@ class PullPacer:
             if not self.pending(read.request_id):
                 self._age.pop(read.request_id, None)
                 self._totals.pop(read.request_id, None)
+                due = self._deadline.pop(read.request_id, None)
+                if due is not None and self._clock() > due:
+                    self.missed += 1
         self.pieces += 1
         self.posted_bytes += nbytes
+        self._step_posted += nbytes
         self._late_counted = False
         self._flying_small = False
         return nbytes
