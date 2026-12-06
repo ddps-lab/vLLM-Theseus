@@ -79,7 +79,8 @@ class _PacedRead:
         posted = int(self._ends[end - 1]) - done
         self._next = end
         self.remaining_bytes -= posted
-        return handle, posted
+        # The pacer asks about the piece with its request (_read_in_flight).
+        return (self.request_id, handle), posted
 
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
@@ -116,8 +117,17 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 pace.on_conflict,
             )
 
-    def _read_in_flight(self, handle: Any) -> bool:
-        """For the pacer: asked until it answers no, once, for every piece."""
+    def _read_in_flight(self, piece: tuple[str, int]) -> bool:
+        """For the pacer: asked until it answers no, once, for every piece.
+
+        get_finished releases a READ it sees complete, possibly before the
+        pacer has seen it: a handle no longer listed for its request has been
+        released (complete or failed) and is not asked about again, since NIXL
+        would read freed memory (seen as a segfault in getXferStatus).
+        """
+        request_id, handle = piece
+        if handle not in self._recving_transfers.get(request_id, ()):
+            return False
         try:
             state = self.nixl_wrapper.check_xfer_state(handle)
             if state == "DONE" and self._pacer is not None:
