@@ -160,6 +160,11 @@ class RemoteMeta:
     engine_id: str
     request_id: str
     blocks_expiry_time: float | None = None
+    # [theseus plan21] Wall-clock time (time.time, this node) at which the
+    # request's TTFT started: its arrival here less the seconds the router
+    # reports it spent before (``ttft_elapsed_s``). The paced pull's ``slo``
+    # policy sets the KV deadline from it.
+    ttft_start: float | None = None
 
 
 @dataclass
@@ -220,6 +225,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         request_id: ReqId,
         local_block_ids: BlockIds,
         kv_transfer_params: dict[str, Any],
+        arrival_time: float | None = None,
     ):
         req = self._add_new_req(local_block_ids, kv_transfer_params)
         req.remote = RemoteMeta(
@@ -229,5 +235,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             host=kv_transfer_params["remote_host"],
             port=kv_transfer_params["remote_port"],
             blocks_expiry_time=kv_transfer_params.get("remote_blocks_expiry_time"),
+            ttft_start=(
+                None
+                if arrival_time is None
+                else arrival_time - float(kv_transfer_params.get("ttft_elapsed_s", 0.0))
+            ),
         )
         self.reqs_to_recv[request_id] = req

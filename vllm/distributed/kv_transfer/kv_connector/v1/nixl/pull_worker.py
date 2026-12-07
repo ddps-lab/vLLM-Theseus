@@ -46,8 +46,10 @@ class _PacedRead:
         nbytes: np.ndarray,
         notif_id: bytes,
         post_args: dict[str, Any],
+        ttft_start: float | None = None,
     ) -> None:
         self.request_id = request_id
+        self.ttft_start = ttft_start
         self._worker = worker
         self._ends = np.cumsum(nbytes, dtype=np.int64)
         self._next = 0
@@ -77,7 +79,8 @@ class _PacedRead:
         posted = int(self._ends[end - 1]) - done
         self._next = end
         self.remaining_bytes -= posted
-        return handle, posted
+        # The pacer asks about the piece with its request (_read_in_flight).
+        return (self.request_id, handle), posted
 
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
@@ -97,7 +100,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             pull_pacer.set_active(self._pacer)
             logger.info(
                 "Paced KV pull: policy=%s start=%.2f Gbps fixed=%d B ratio=%.3f/%d "
-                "margin=%.0f us wait_share=%.2f small=%d B late_steps=%d max_steps=%d",
+                "margin=%.0f us wait_share=%.2f small=%d B late_steps=%d max_steps=%d "
+                "ttft=%.0f ms tpot=%.1f ms on_conflict=%s",
                 pace.policy,
                 pace.rate * 8 / 1e9,
                 pace.fixed_bytes,
@@ -108,10 +112,22 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 pace.small_bytes,
                 pace.late_steps,
                 pace.max_steps,
+                pace.ttft_s * 1e3,
+                pace.tpot_s * 1e3,
+                pace.on_conflict,
             )
 
-    def _read_in_flight(self, handle: Any) -> bool:
-        """For the pacer: asked until it answers no, once, for every piece."""
+    def _read_in_flight(self, piece: tuple[str, int]) -> bool:
+        """For the pacer: asked until it answers no, once, for every piece.
+
+        get_finished releases a READ it sees complete, possibly before the
+        pacer has seen it: a handle no longer listed for its request has been
+        released (complete or failed) and is not asked about again, since NIXL
+        would read freed memory (seen as a segfault in getXferStatus).
+        """
+        request_id, handle = piece
+        if handle not in self._recving_transfers.get(request_id, ()):
+            return False
         try:
             state = self.nixl_wrapper.check_xfer_state(handle)
             if state == "DONE" and self._pacer is not None:
@@ -135,6 +151,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if (waiting or pacer.pieces != before) and (log := kv_readlog()) is not None:
             log.note(4, pacer.pieces, pacer.posted_bytes, pacer.waiting_bytes)
             log.note(5, int(pacer.rate), pacer.late, pacer.flushes)
+            if pacer.cfg.policy == "slo":
+                log.note(6, pacer.step_need, pacer.step_posted, pacer.conflicts)
+                log.note(7, int(pacer.step_time * 1e6), pacer.step_extra, pacer.missed)
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):
         if self._pacer is not None:
@@ -487,6 +506,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if self._pacer is not None:
             # Listed for get_finished even before its first piece is posted.
             self._recving_transfers.setdefault(request_id, [])
+            meta = self._recving_metadata.get(request_id)
             self._pacer.add(
                 _PacedRead(
                     self,
@@ -497,6 +517,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         local_ids=local_block_descs_ids,
                         remote_ids=remote_block_descs_ids,
                         fixed=fixed,
+                    ),
+                    ttft_start=(
+                        meta.remote.ttft_start
+                        if meta is not None and meta.remote is not None
+                        else None
                     ),
                 )
             )

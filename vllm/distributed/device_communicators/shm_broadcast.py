@@ -52,6 +52,7 @@ if envs.VLLM_USE_SPINLOOP_EXT:
             "spinloop extension could not be loaded, disabling VLLM_USE_SPINLOOP_EXT!"
         )
 SPINLOOP_TIMEOUT_SECONDS = 0.1
+SHM_IDLE_POLL_MS = 10
 
 if TYPE_CHECKING:
     from _typeshed import SizedBuffer
@@ -124,6 +125,7 @@ class SpinCondition:
         context: zmq.Context,
         notify_address: str,
         busy_loop_s: float = 1,
+        idle_poll_ms: int | None = None,
     ):
         self.is_reader = is_reader
 
@@ -133,6 +135,10 @@ class SpinCondition:
 
             # Time to keep busy-looping on the shm buffer before going idle
             self.busy_loop_s = busy_loop_s
+            # Longest sleep of one idle wait before the buffer is checked
+            # again, so that a notification lost while the subscription is
+            # still being set up only delays the read
+            self.idle_poll_ms = idle_poll_ms
 
             # Readers subscribe to write notifications
             self.local_notify_socket: zmq.Socket = context.socket(SUB)
@@ -195,6 +201,12 @@ class SpinCondition:
         if current_time <= self.last_read + self.busy_loop_s:
             sched_yield()
         else:
+            if self.idle_poll_ms is not None:
+                timeout_ms = (
+                    self.idle_poll_ms
+                    if timeout_ms is None
+                    else min(timeout_ms, self.idle_poll_ms)
+                )
             events = dict(self.poller.poll(timeout=timeout_ms))
 
             if self.read_cancel_socket in events:
@@ -481,9 +493,27 @@ class MessageQueue:
 
             self.remote_socket = None
             assert isinstance(handle.local_notify_addr, str)
-            self._spin_condition = SpinCondition(
-                is_reader=True, context=context, notify_address=handle.local_notify_addr
-            )
+            busy_loop_s = envs.VLLM_SHM_BUSY_LOOP_S
+            if busy_loop_s is None:
+                self._spin_condition = SpinCondition(
+                    is_reader=True,
+                    context=context,
+                    notify_address=handle.local_notify_addr,
+                )
+            else:
+                logger.info_once(
+                    "Shared memory queue readers spin for %.3f s after a read, "
+                    "then sleep at most %d ms per wait (VLLM_SHM_BUSY_LOOP_S)",
+                    busy_loop_s,
+                    SHM_IDLE_POLL_MS,
+                )
+                self._spin_condition = SpinCondition(
+                    is_reader=True,
+                    context=context,
+                    notify_address=handle.local_notify_addr,
+                    busy_loop_s=busy_loop_s,
+                    idle_poll_ms=SHM_IDLE_POLL_MS,
+                )
         else:
             self.buffer = None  # type: ignore
             self.current_idx = -1

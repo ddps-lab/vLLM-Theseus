@@ -71,8 +71,10 @@ loops as soon as that copy (so the experts) has run, so the micro-batch
 thread does not wait for the experts before it moves on. Off: it waits and
 posts in ``combine_send``. ``VLLM_P2P_NIXL_SERIAL_WRITES=1`` keeps at most one
 WRITE in flight per peer, like the AFD connector's ``AFD_NIXL_SERIAL_WRITES``
-(see the setting). ``VLLM_P2P_NIXL_SEND_THREAD=1`` posts the dispatch and
-combine WRITEs from a send thread instead (see the setting).
+(see the setting). ``VLLM_P2P_NIXL_EAGER_NOTIF=1`` sends a WRITE's
+notification right after the WRITE is posted (see the setting).
+``VLLM_P2P_NIXL_SEND_THREAD=1`` posts the dispatch and combine WRITEs from a
+send thread instead (see the setting).
 
 [theseus p2p_delta] Delta dispatch (``delta_row_bytes`` > 0, driven by
 ``prepare_finalize/p2p_delta.py``): the hidden region is replaced by a byte
@@ -134,6 +136,19 @@ NIXL_MEM_TYPE = "DRAM"
 # and posted from the polling loops once that one is seen complete. Unset or
 # 0: every WRITE is posted at once.
 _SERIAL_WRITES = os.environ.get("VLLM_P2P_NIXL_SERIAL_WRITES", "0") == "1"
+# VLLM_P2P_NIXL_EAGER_NOTIF=1: post a WRITE without a notification and send
+# the notification with send_notif right after it (the AFD connector's
+# AFD_NIXL_EAGER_NOTIF). A notification that goes with the WRITE leaves only
+# after the flush that follows the rows has completed; over UCX's TCP
+# transport that flush waits for the peer to acknowledge every row, the
+# acknowledgement queues behind what the peer is sending to this rank, and
+# the notification also waits until this rank checks the WRITE's state. The
+# rows and the notification travel on the one UCX endpoint to the peer in the
+# order they were posted (checked over loopback with NIXL 1.3.1 and UCX 1.21;
+# UCX does not document it, so check it again on a new transport). The WRITE
+# is still checked until complete before its send buffer is reused. Unset or
+# 0: the notification goes with the WRITE.
+_EAGER_NOTIF = os.environ.get("VLLM_P2P_NIXL_EAGER_NOTIF", "0") == "1"
 
 # VLLM_P2P_NIXL_WAITLOG=<path prefix>: every _wait_until call appends (start, duration,
 # kind) to <prefix>.<pid>.bin as three little-endian int64 (wall-clock ns, ns,
@@ -518,10 +533,11 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
         self._register_agents()
         logger.info(
             "p2p_nixl engine rank %d: defer_combine=%s serial_writes=%s "
-            "send_thread=%s host_gather=%s",
+            "eager_notif=%s send_thread=%s host_gather=%s",
             self.rank,
             _DEFER_COMBINE,
             _SERIAL_WRITES,
+            _EAGER_NOTIF,
             _SEND_THREAD,
             _HOST_GATHER,
         )
@@ -689,9 +705,11 @@ class P2pNixlAll2AllEngine(P2pAll2AllEngine):
             self.agent.get_xfer_descs(write.src, NIXL_MEM_TYPE),
             self.agent.get_xfer_descs(write.dst, NIXL_MEM_TYPE),
             self._peer_agents[write.peer],
-            write.notif,
+            b"" if _EAGER_NOTIF else write.notif,
         )
         state = self.agent.transfer(handle)
+        if _EAGER_NOTIF and state != XFER_FAILED:
+            self.agent.send_notif(self._peer_agents[write.peer], write.notif)
         _mark(f"p2p_nixl.write_post[{write.slot}:{write.notif.decode()}:{write.peer}]")
         if state == XFER_FAILED:
             raise RuntimeError(f"p2p_nixl: WRITE to rank {write.peer} failed to post")

@@ -412,6 +412,7 @@ class NixlBaseConnectorScheduler:
                 request_id=req_id,
                 local_block_ids=block_ids,
                 kv_transfer_params=req.kv_transfer_params,
+                arrival_time=req.arrival_time,
             )
 
         if self.use_host_buffer:
