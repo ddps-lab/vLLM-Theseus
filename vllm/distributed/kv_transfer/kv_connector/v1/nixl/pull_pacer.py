@@ -89,7 +89,8 @@ in even shares over its receives: (1) ``K_slack * (1 - r)`` (``r``: the
 smallest TTFT slack of the requests that can still make their deadline, over
 ``TTFT_MS``, within 0..1), (2) that or ``K_need - K_gap``, whichever is more,
 (3) ``K_slack``, the format rule making the rest of the room
-(``decision().cut``: the bytes the partial sums have to shrink by), (4)
+(``decision().cut``: the bytes the partial sums have to shrink by, with the
+last step's overrun of ``TPOT_MS`` at the arrival rate added), (4)
 ``K_slack``, or with ``ON_CONFLICT=ttft`` what the deadlines need beyond the
 least accurate format. Requests that cannot make their deadline go after the
 others. With ``VLLM_NIXL_KV_PULL_PACE_ACT=0`` the values are only computed
@@ -563,7 +564,12 @@ class PullPacer:
             extra = slack
             if cfg.on_conflict == "ttft":
                 extra = max(need - gap - cut_max, slack)
-        cut = max(need - gap - slack, 0.0) + max(step - cfg.tpot_s, 0.0) * rate
+        # The format's cut: what the deadlines lack past the slack and the
+        # last step's overrun of the TPOT SLO (the last step, not ``step``: a
+        # long step stays among the recent ones and would cut again).
+        measured = len(self._steps_adj) >= min(_STEP_SAMPLES_MIN, cfg.step_window)
+        over = max(self._steps_adj[-1] - cfg.tpot_s, 0.0) if measured else 0.0
+        cut = max(need - gap - slack, 0.0) + over * rate
         d = self.decision
         d.steps += 1
         d.step_time = step
@@ -576,7 +582,6 @@ class PullPacer:
             self._extra_left = extra
             self._extra_at_begin = extra
             self._extra_plan_left = extra
-            measured = len(self._steps_adj) >= min(_STEP_SAMPLES_MIN, cfg.step_window)
             if case == 4 and measured:
                 self.conflicts += 1
             if late and len(late) < len(left_bytes):
