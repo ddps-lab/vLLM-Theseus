@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import argparse
+import asyncio
 import itertools
 import logging
 import os
@@ -73,7 +74,24 @@ async def lifespan(app: FastAPI):
         f"and {len(app.state.decode_clients)} decode clients."
     )
 
+    # [theseus plan22] The decisions of the decode nodes' paced KV pull.
+    app.state.kv_reports = {}
+    app.state.kv_report_counts = {}
+    app.state.kv_reports_bad = 0
+    app.state.kv_held = []
+    transport = None
+    if global_args.kv_pace_report_port:
+        transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: _KvPaceReports(app.state),
+            local_addr=(global_args.host, global_args.kv_pace_report_port),
+        )
+        print(f"kv pace reports on udp port {global_args.kv_pace_report_port}")
+
     yield
+
+    if transport is not None:
+        transport.close()
+        _print_kv_pace(app.state, "at the end")
 
     # Shutdown: Close all clients
     for client_info in app.state.prefill_clients:
@@ -85,6 +103,63 @@ async def lifespan(app: FastAPI):
 
 # Update FastAPI app initialization to use lifespan
 app = FastAPI(lifespan=lifespan)
+
+
+class _KvPaceReports(asyncio.DatagramProtocol):
+    """[theseus plan22] One decision of a decode node's paced KV pull per
+    datagram: ``<node> <pid> <step> <case> <bytes of KV waiting>``."""
+
+    def __init__(self, state) -> None:
+        self.state = state
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        state = self.state
+        try:
+            node, pid, step, case, waiting = data.decode().split()
+            entry = (int(case), int(waiting), int(step), time.monotonic())
+        except ValueError:
+            state.kv_reports_bad += 1
+            return
+        state.kv_reports.setdefault(node, {})[pid] = entry
+        state.kv_report_counts[node] = state.kv_report_counts.get(node, 0) + 1
+
+
+def kv_pace_blocked(reports: dict, now: float, stale_s: float) -> bool:
+    """[theseus plan22] Whether a node takes no new requests: one of its
+    processes reported case 4 within ``stale_s``."""
+    return any(
+        case == 4 and now - seen <= stale_s for case, _, _, seen in reports.values()
+    )
+
+
+async def next_open_decode(app) -> tuple[dict, float]:
+    """[theseus plan22] The next decode client in round-robin order whose
+    node is not blocked, waiting while all are; and the seconds waited."""
+    state = app.state
+    stale_s = global_args.kv_pace_report_stale_ms / 1000
+    start = time.monotonic()
+    while True:
+        now = time.monotonic()
+        for _ in state.decode_clients:
+            client = state.decode_clients[next(state.decode_iterator)]
+            reports = state.kv_reports.get(f"{client['host']}:{client['port']}", {})
+            if not kv_pace_blocked(reports, now, stale_s):
+                return client, now - start
+        await asyncio.sleep(0.001)
+
+
+def _print_kv_pace(state, when: str) -> None:
+    held = state.kv_held
+    last = {
+        node: {pid: entry[2] for pid, entry in reports.items()}
+        for node, reports in state.kv_reports.items()
+    }
+    print(
+        f"kv pace {when}: reports {state.kv_report_counts} (bad "
+        f"{state.kv_reports_bad}), last step per process {last}, requests held "
+        f"{len(held)}, held ms max {max(held, default=0.0) * 1e3:.1f}",
+        flush=True,
+    )
 
 
 def parse_args():
@@ -113,6 +188,10 @@ def parse_args():
     parser.add_argument(
         "--decoder-ports", "--decoder-port", type=int, nargs="+", default=[8200]
     )
+    # [theseus plan22] The decode nodes' paced KV pull decisions
+    # (VLLM_NIXL_KV_PULL_PACE_REPORT): no new requests to a node in case 4.
+    parser.add_argument("--kv-pace-report-port", type=int, default=None)
+    parser.add_argument("--kv-pace-report-stale-ms", type=float, default=200.0)
 
     args = parser.parse_args()
 
@@ -224,6 +303,15 @@ async def _handle_completions(api: str, request: Request):
         req_data = await request.json()
         request_id = str(uuid.uuid4())
 
+        # [theseus plan22] With the decode nodes' reports, the decode node is
+        # picked first and the request waits here while all are in case 4.
+        decode_client_info = None
+        if global_args.kv_pace_report_port:
+            decode_client_info, held = await next_open_decode(request.app)
+            if held > 0.001:
+                request.app.state.kv_held.append(held)
+                print(f"kv pace: request {request_id} held {held * 1e3:.1f} ms")
+
         # Get the next prefill client in round-robin fashion
         prefill_client_info = get_next_client(request.app, "prefill")
 
@@ -243,7 +331,8 @@ async def _handle_completions(api: str, request: Request):
             req_data["kv_transfer_params"] = kv_transfer_params
 
         # Get the next decode client in round-robin fashion
-        decode_client_info = get_next_client(request.app, "decode")
+        if decode_client_info is None:
+            decode_client_info = get_next_client(request.app, "decode")
 
         logger.debug("Using %s %s", prefill_client_info, decode_client_info)
 

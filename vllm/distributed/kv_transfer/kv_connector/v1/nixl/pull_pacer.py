@@ -94,7 +94,10 @@ last step's overrun of ``TPOT_MS`` at the arrival rate added), (4)
 ``K_slack``, or with ``ON_CONFLICT=ttft`` what the deadlines need beyond the
 least accurate format. Requests that cannot make their deadline go after the
 others. With ``VLLM_NIXL_KV_PULL_PACE_ACT=0`` the values are only computed
-and logged, and the pieces are those of ``slo``.
+and logged, and the pieces are those of ``slo``. With
+``VLLM_NIXL_KV_PULL_PACE_REPORT`` every decision also goes to the request
+router as one UDP datagram (``<REPORT_ID> <pid> <step> <case> <bytes of KV
+waiting>``), which keeps new requests from a node in case 4.
 
 Policies for comparison: ``fixed:<bytes>`` posts that many bytes at every
 receive; ``ratio:<fraction>[:<every>]`` posts that fraction of the request's
@@ -104,6 +107,7 @@ the computation time or posts while waiting.
 
 import dataclasses
 import os
+import socket
 import time
 from collections import deque
 from collections.abc import Callable
@@ -154,6 +158,9 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_LATE_STEPS`` (2): steps after which a request
       takes its even share regardless of the room.
     * ``VLLM_NIXL_KV_PULL_PACE_MAX_STEPS`` (8): steps a request may wait.
+    * ``VLLM_NIXL_KV_PULL_PACE_REPORT`` (``knobs``): ``<host>:<port>`` of the
+      request router's UDP port that gets every decision, and
+      ``VLLM_NIXL_KV_PULL_PACE_REPORT_ID``: the name it knows this node by.
     """
 
     def __init__(
@@ -173,6 +180,8 @@ class PacerConfig:
         on_conflict: str = "ttft",
         step_window: int = 8,
         act: bool = True,
+        report: str = "",
+        report_id: str = "",
     ) -> None:
         if policy not in ("gap", "slo", "knobs", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -191,6 +200,16 @@ class PacerConfig:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE=ratio:<fraction> needs 0 < f <= 1")
         if link_gbps <= 0:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_GBPS must be positive")
+        self.report: tuple[str, int] | None = None
+        if report:
+            host, _, port = report.rpartition(":")
+            if policy != "knobs" or not host or not port.isdigit() or not report_id:
+                raise ValueError(
+                    "VLLM_NIXL_KV_PULL_PACE_REPORT=<host>:<port> needs the knobs "
+                    "policy and VLLM_NIXL_KV_PULL_PACE_REPORT_ID"
+                )
+            self.report = (host, int(port))
+        self.report_id = report_id
         self.policy = policy
         self.rate = link_gbps * 1e9 / 8
         self.fixed_bytes = fixed_bytes
@@ -241,6 +260,8 @@ class PacerConfig:
             on_conflict=os.environ.get(prefix + "ON_CONFLICT", "ttft"),
             step_window=int(_env_float(prefix + "STEP_WINDOW", 8)),
             act=os.environ.get(prefix + "ACT", "1") != "0",
+            report=os.environ.get(prefix + "REPORT", ""),
+            report_id=os.environ.get(prefix + "REPORT_ID", ""),
         )
 
 
@@ -356,6 +377,14 @@ class PullPacer:
         self._prev_combine_low = 0.0
         self._extra_plan_left = 0.0
         self.decision = KnobDecision()
+        # knobs: the request router's UDP port for every decision (None: off).
+        self._report_sock: socket.socket | None = None
+        if config.report is not None:
+            self._report_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._report_sock.setblocking(False)
+            self._report_addr: tuple[str, int] = config.report
+            self._report_head = f"{config.report_id} {os.getpid()}"
+        self.reports_failed = 0
         # Counters for the log.
         self.pieces = 0
         self.posted_bytes = 0
@@ -577,6 +606,12 @@ class PullPacer:
         d.combine, d.cut_max = int(self._prev_combine), int(cut_max)
         d.case, d.ttft_ratio, d.extra, d.cut = case, ratio, int(extra), int(cut)
         d.waiting = len(left_bytes)
+        if self._report_sock is not None:
+            message = f"{self._report_head} {d.steps} {case} {sum(left_bytes.values())}"
+            try:
+                self._report_sock.sendto(message.encode(), self._report_addr)
+            except OSError:
+                self.reports_failed += 1
         if self._acting:
             self._need = need
             self._extra_left = extra
