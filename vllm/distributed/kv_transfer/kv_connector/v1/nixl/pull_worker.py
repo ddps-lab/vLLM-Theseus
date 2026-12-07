@@ -166,6 +166,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             log.note(9, d.need, d.gap, d.slack)
             log.note(10, d.combine, d.cut_max, d.case)
             log.note(11, int(d.ttft_ratio * 1e6), d.cut, d.waiting)
+            log.note(12, d.position, d.want, int(d.idle * 1e6))
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):
         if self._pacer is not None:

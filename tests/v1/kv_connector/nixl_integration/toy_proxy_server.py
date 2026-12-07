@@ -107,7 +107,11 @@ app = FastAPI(lifespan=lifespan)
 
 class _KvPaceReports(asyncio.DatagramProtocol):
     """[theseus plan22] One decision of a decode node's paced KV pull per
-    datagram: ``<node> <pid> <step> <case> <bytes of KV waiting>``."""
+    datagram: ``<node> <pid> <step> <case> <bytes of KV waiting>``.
+
+    A process blocks its node from case 4 on until it reports case 1 or 2
+    (case 3 keeps what it was), so that a node does not take new requests
+    while its combine format is still being lowered."""
 
     def __init__(self, state) -> None:
         self.state = state
@@ -116,20 +120,34 @@ class _KvPaceReports(asyncio.DatagramProtocol):
         state = self.state
         try:
             node, pid, step, case, waiting = data.decode().split()
-            entry = (int(case), int(waiting), int(step), time.monotonic())
+            case_n, waiting_n, step_n = int(case), int(waiting), int(step)
         except ValueError:
             state.kv_reports_bad += 1
             return
-        state.kv_reports.setdefault(node, {})[pid] = entry
+        reports = state.kv_reports.setdefault(node, {})
+        before = reports.get(pid)
+        blocked = before is not None and before[4]
+        if case_n == 4:
+            blocked = True
+        elif case_n in (1, 2):
+            blocked = False
+        first = before[5] if before is not None else step_n
+        reports[pid] = (
+            case_n,
+            waiting_n,
+            step_n,
+            time.monotonic(),
+            blocked,
+            first,
+        )
         state.kv_report_counts[node] = state.kv_report_counts.get(node, 0) + 1
 
 
 def kv_pace_blocked(reports: dict, now: float, stale_s: float) -> bool:
     """[theseus plan22] Whether a node takes no new requests: one of its
-    processes reported case 4 within ``stale_s``."""
-    return any(
-        case == 4 and now - seen <= stale_s for case, _, _, seen in reports.values()
-    )
+    processes is blocked (case 4, and no case 1 or 2 since) and reported
+    within ``stale_s``."""
+    return any(entry[4] and now - entry[3] <= stale_s for entry in reports.values())
 
 
 async def next_open_decode(app) -> tuple[dict, float]:
@@ -150,13 +168,14 @@ async def next_open_decode(app) -> tuple[dict, float]:
 
 def _print_kv_pace(state, when: str) -> None:
     held = state.kv_held
-    last = {
-        node: {pid: entry[2] for pid, entry in reports.items()}
+    steps = {
+        node: {pid: (entry[5], entry[2]) for pid, entry in reports.items()}
         for node, reports in state.kv_reports.items()
     }
     print(
         f"kv pace {when}: reports {state.kv_report_counts} (bad "
-        f"{state.kv_reports_bad}), last step per process {last}, requests held "
+        f"{state.kv_reports_bad}), (first, last) step per process {steps}, "
+        f"requests held "
         f"{len(held)}, held ms max {max(held, default=0.0) * 1e3:.1f}",
         flush=True,
     )
@@ -189,7 +208,8 @@ def parse_args():
         "--decoder-ports", "--decoder-port", type=int, nargs="+", default=[8200]
     )
     # [theseus plan22] The decode nodes' paced KV pull decisions
-    # (VLLM_NIXL_KV_PULL_PACE_REPORT): no new requests to a node in case 4.
+    # (VLLM_NIXL_KV_PULL_PACE_REPORT): no new requests to a node from case 4
+    # until case 1 or 2.
     parser.add_argument("--kv-pace-report-port", type=int, default=None)
     parser.add_argument("--kv-pace-report-stale-ms", type=float, default=200.0)
 
@@ -304,7 +324,7 @@ async def _handle_completions(api: str, request: Request):
         request_id = str(uuid.uuid4())
 
         # [theseus plan22] With the decode nodes' reports, the decode node is
-        # picked first and the request waits here while all are in case 4.
+        # picked first and the request waits here while all are blocked.
         decode_client_info = None
         if global_args.kv_pace_report_port:
             decode_client_info, held = await next_open_decode(request.app)

@@ -113,6 +113,9 @@ logger = init_logger(__name__)
 #   kind 10: a = partial-sum bytes D, b = D_cut, c = case (1..4)
 #   kind 11: a = smallest TTFT slack ratio r * 1e6, b = bytes the partial sums
 #            should shrink by, c = requests waiting
+#   kind 12: a = format position the step used, b = the one it wanted (-1:
+#            no kv_slo format rule), c = idle engine time left out of the
+#            previous step (us)
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 

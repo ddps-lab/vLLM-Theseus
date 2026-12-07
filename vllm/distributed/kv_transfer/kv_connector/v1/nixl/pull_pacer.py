@@ -83,21 +83,29 @@ on this rank (see ``_decide``):
 * ``D_cut``: by how much the partial sums of the step would shrink in the
   least accurate format (the communication code reports both sizes).
 
-The first case that holds: (1) ``K_need <= K_gap``, (2) ``<= K_gap + K_slack``,
-(3) ``<= K_gap + K_slack + D_cut``, (4) beyond. Beyond the room a step takes,
-in even shares over its receives: (1) ``K_slack * (1 - r)`` (``r``: the
-smallest TTFT slack of the requests that can still make their deadline, over
-``TTFT_MS``, within 0..1), (2) that or ``K_need - K_gap``, whichever is more,
-(3) ``K_slack``, the format rule making the rest of the room
-(``decision().cut``: the bytes the partial sums have to shrink by, with the
-last step's overrun of ``TPOT_MS`` at the arrival rate added), (4)
-``K_slack``, or with ``ON_CONFLICT=ttft`` what the deadlines need beyond the
-least accurate format. Requests that cannot make their deadline go after the
-others. With ``VLLM_NIXL_KV_PULL_PACE_ACT=0`` the values are only computed
-and logged, and the pieces are those of ``slo``. With
-``VLLM_NIXL_KV_PULL_PACE_REPORT`` every decision also goes to the request
-router as one UDP datagram (``<REPORT_ID> <pid> <step> <case> <bytes of KV
-waiting>``), which keeps new requests from a node in case 4.
+The bytes the partial sums have to shrink by (``decision().cut``, read by the
+format rule) are what the deadlines lack past the TPOT slack plus the last
+step's overrun of ``TPOT_MS`` at the arrival rate (a TPOT burst). The first
+case that holds: (1) no cut and ``K_need <= K_gap``, (2) no cut, (3) a cut of
+at most ``D_cut``, (4) beyond. Beyond the room a step takes, in even shares
+over its receives: (1) nothing, (2) ``K_need - K_gap``, (3) and (4)
+``K_slack``, the format rule making the rest of the room. Requests that
+cannot make their deadline go after the others. For comparison:
+``PREPULL=1`` takes ``K_slack * (1 - r)`` in (1) and at least that in (2)
+(``r``: the smallest TTFT slack of the requests that can still make their
+deadline, over ``TTFT_MS``, within 0..1); ``SLACK=0`` leaves the TPOT slack
+to the format (no case 2); ``ON_CONFLICT=ttft`` takes what the deadlines
+need beyond the least accurate format in (4). With
+``VLLM_NIXL_KV_PULL_PACE_ACT=0`` the values are only computed and logged:
+the pieces are those of ``slo`` and the format rule does not see them. With
+``VLLM_NIXL_KV_PULL_PACE_REPORT`` every decision of a rank that has received
+partial sums also goes to the request router as one UDP datagram
+(``<REPORT_ID> <pid> <step> <case> <bytes of KV waiting>``), which keeps new
+requests from a node from its case 4 to its next case 1 or 2.
+
+A step whose end is more than ``TPOT_MS`` before the next step's start was
+followed by an idle engine: its time is its own length plus the low value of
+the recent times between steps.
 
 Policies for comparison: ``fixed:<bytes>`` posts that many bytes at every
 receive; ``ratio:<fraction>[:<every>]`` posts that fraction of the request's
@@ -143,9 +151,14 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_STEP_WINDOW`` (8, ``knobs``): steps whose
       largest time is the step time.
     * ``VLLM_NIXL_KV_PULL_PACE_ACT`` (1, ``knobs``): 0 computes and logs the
-      decisions but posts as ``slo``.
-    * ``VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT`` (``ttft``): which SLO wins when a
-      deadline needs more than the TPOT slack carries (``ttft`` or ``tpot``).
+      decisions but posts as ``slo`` and leaves the format as it is.
+    * ``VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT`` (``ttft``; ``knobs`` acting:
+      ``tpot``): which SLO wins when a deadline needs more than the TPOT
+      slack carries (``ttft`` or ``tpot``); ``knobs`` asks it in case 4 only.
+    * ``VLLM_NIXL_KV_PULL_PACE_PREPULL`` (0, ``knobs``): 1 takes
+      ``K_slack * (1 - r)`` ahead of the deadlines in cases 1 and 2.
+    * ``VLLM_NIXL_KV_PULL_PACE_SLACK`` (1, ``knobs``): 0 spends no TPOT slack
+      on KV (the logged ``K_slack`` and the format rule keep the measured one).
     * ``VLLM_NIXL_KV_PULL_PACE_GBPS`` (1.0): inbound rate assumed until pieces
       have been measured.
     * ``VLLM_NIXL_KV_PULL_PACE_MARGIN_US`` (200): left free at the end of the
@@ -177,11 +190,13 @@ class PacerConfig:
         max_steps: int = 8,
         ttft_s: float = 0.0,
         tpot_s: float = 0.0,
-        on_conflict: str = "ttft",
+        on_conflict: str = "",
         step_window: int = 8,
         act: bool = True,
         report: str = "",
         report_id: str = "",
+        prepull: bool = False,
+        use_slack: bool = True,
     ) -> None:
         if policy not in ("gap", "slo", "knobs", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -192,6 +207,10 @@ class PacerConfig:
             )
         if step_window < 1:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_STEP_WINDOW must be >= 1")
+        if not on_conflict:
+            # knobs: the TPOT SLO is a line (the deadlines past the least
+            # accurate format hold new requests instead); ACT=0 posts as slo.
+            on_conflict = "tpot" if policy == "knobs" and act else "ttft"
         if on_conflict not in ("ttft", "tpot"):
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT must be ttft or tpot")
         if policy == "fixed" and fixed_bytes <= 0:
@@ -225,6 +244,8 @@ class PacerConfig:
         self.on_conflict = on_conflict
         self.step_window = step_window
         self.act = act
+        self.prepull = prepull
+        self.use_slack = use_slack
 
     @property
     def paced_in_gaps(self) -> bool:
@@ -257,11 +278,13 @@ class PacerConfig:
             max_steps=int(_env_float(prefix + "MAX_STEPS", 8)),
             ttft_s=_env_float(prefix + "TTFT_MS", 0) * 1e-3,
             tpot_s=_env_float(prefix + "TPOT_MS", 0) * 1e-3,
-            on_conflict=os.environ.get(prefix + "ON_CONFLICT", "ttft"),
+            on_conflict=os.environ.get(prefix + "ON_CONFLICT", ""),
             step_window=int(_env_float(prefix + "STEP_WINDOW", 8)),
             act=os.environ.get(prefix + "ACT", "1") != "0",
             report=os.environ.get(prefix + "REPORT", ""),
             report_id=os.environ.get(prefix + "REPORT_ID", ""),
+            prepull=os.environ.get(prefix + "PREPULL", "0") != "0",
+            use_slack=os.environ.get(prefix + "SLACK", "1") != "0",
         )
 
 
@@ -280,7 +303,8 @@ class KnobDecision:
 
     steps: int = 0
     step_time: float = 0.0  # s, in use
-    last_step: float = 0.0  # s, measured
+    last_step: float = 0.0  # s, measured (an idle engine after it left out)
+    idle: float = 0.0  # s, idle engine left out of last_step
     last_extra: int = 0  # taken beyond the room in the previous step
     need: int = 0  # K_need
     gap: int = 0  # K_gap
@@ -289,9 +313,13 @@ class KnobDecision:
     cut_max: int = 0  # D_cut
     case: int = 0  # 1..4, 0 before the first decision
     ttft_ratio: float = 1.0  # r
-    extra: int = 0  # K_slack * (1 - r)
+    extra: int = 0  # taken beyond the room, planned
     cut: int = 0  # by how much the partial sums should shrink
     waiting: int = 0  # requests waiting
+    # Written by the format rule (kv_slo) at the step's first dispatch: the
+    # position in use and the one it wants (-1: no such rule).
+    position: int = -1
+    want: int = -1
 
 
 class PullPacer:
@@ -366,6 +394,8 @@ class PullPacer:
         self._acting = self._knobs and config.act
         self._deadline_raw: dict[str, float] = {}
         self._steps_adj: deque[float] = deque(maxlen=config.step_window)
+        self._last_end: float | None = None
+        self._betweens: deque[float] = deque(maxlen=64)
         self._step_inbound: list[float] = []
         self._step_last_inbound: float | None = None
         self._step_combine = 0.0
@@ -502,14 +532,25 @@ class PullPacer:
         if self._last_begin is not None and self._last_had_gaps:
             self._steps.append(now - self._last_begin)
             if self._knobs:
-                # What this rank took beyond the room made the step longer.
                 last = now - self._last_begin
+                idle = 0.0
+                if self._last_end is not None:
+                    between = now - self._last_end
+                    if between > self.cfg.tpot_s:
+                        # No requests: the engine was idle, not slow.
+                        idle = between - (_low(self._betweens) or 0.0)
+                        last -= idle
+                    else:
+                        self._betweens.append(between)
                 self.decision.last_step = last
+                self.decision.idle = idle
+                # What this rank took beyond the room made the step longer.
                 self.decision.last_extra = self._step_extra_posted
                 adjusted = last - self._step_extra_posted / self.rate
                 self._steps_adj.append(max(adjusted, 1e-6))
         self._step_extra_posted = 0
         self._last_begin = now
+        self._last_end = None
         self._step_t0 = now
         self._gap_t = None
         self._gap_i = 0
@@ -572,33 +613,36 @@ class PullPacer:
             least = margin if least is None else min(least, margin)
         ratio = 1.0 if least is None else min(max(least / cfg.ttft_s, 0.0), 1.0)
         cut_max = max(self._prev_combine - self._prev_combine_low, 0.0)
-        if need <= gap:
-            case = 1
-        elif need <= gap + slack:
-            case = 2
-        elif need <= gap + slack + cut_max:
+        # SLACK=0 leaves the TPOT slack to the format (the logged K_slack and
+        # the format rule's raising keep the measured one).
+        spend = slack if cfg.use_slack else 0.0
+        # The format's cut: what the deadlines lack past the slack and the
+        # last step's overrun of the TPOT SLO, a TPOT burst (the last step, not
+        # ``step``: a long step stays among the recent ones and would cut again).
+        measured = len(self._steps_adj) >= min(_STEP_SAMPLES_MIN, cfg.step_window)
+        over = max(self._steps_adj[-1] - cfg.tpot_s, 0.0) if measured else 0.0
+        cut = max(need - gap - spend, 0.0) + over * rate
+        if cut <= 0:
+            case = 1 if need <= gap else 2
+        elif cut <= cut_max:
             case = 3
         else:
             case = 4
-        # Beyond the room: the TPOT slack as far as the TTFT is short of it,
-        # at least what the deadlines need; past the slack the format makes
-        # the room (case 3), and past the least accurate format ON_CONFLICT
-        # says which SLO gives (case 4).
-        extra = slack * (1.0 - ratio)
-        if case == 2:
-            extra = max(extra, need - gap)
-        elif case == 3:
-            extra = slack
-        elif case == 4:
-            extra = slack
-            if cfg.on_conflict == "ttft":
-                extra = max(need - gap - cut_max, slack)
-        # The format's cut: what the deadlines lack past the slack and the
-        # last step's overrun of the TPOT SLO (the last step, not ``step``: a
-        # long step stays among the recent ones and would cut again).
-        measured = len(self._steps_adj) >= min(_STEP_SAMPLES_MIN, cfg.step_window)
-        over = max(self._steps_adj[-1] - cfg.tpot_s, 0.0) if measured else 0.0
-        cut = max(need - gap - slack, 0.0) + over * rate
+        # Beyond the room: only what the deadlines lack, within the TPOT slack;
+        # past it the format makes the room (case 3), past the least accurate
+        # format new requests wait (case 4) unless ON_CONFLICT=ttft takes what
+        # the deadlines need anyway.
+        if case == 1:
+            extra = 0.0
+        elif case == 2:
+            extra = need - gap
+        else:
+            extra = spend
+            if case == 4 and cfg.on_conflict == "ttft":
+                extra = max(need - gap - cut_max, spend)
+        if cfg.prepull and case <= 2:
+            # For comparison: ahead of the deadlines as far as the TTFT is short.
+            extra = max(extra, spend * (1.0 - ratio))
         d = self.decision
         d.steps += 1
         d.step_time = step
@@ -606,7 +650,8 @@ class PullPacer:
         d.combine, d.cut_max = int(self._prev_combine), int(cut_max)
         d.case, d.ttft_ratio, d.extra, d.cut = case, ratio, int(extra), int(cut)
         d.waiting = len(left_bytes)
-        if self._report_sock is not None:
+        # Only a rank that receives partial sums (an AFD Attention rank).
+        if self._report_sock is not None and self._gaps_per_step:
             message = f"{self._report_head} {d.steps} {case} {sum(left_bytes.values())}"
             try:
                 self._report_sock.sendto(message.encode(), self._report_addr)
@@ -747,6 +792,7 @@ class PullPacer:
 
     def on_step_end(self) -> None:
         if self._knobs:
+            self._last_end = self._clock()
             if self._gap_i:
                 self._finish_knob_step()
             self._step_inbound.clear()
@@ -906,8 +952,9 @@ def on_inbound_gap(nbytes: int, lowest_nbytes: int | None = None) -> None:
 
 
 def decision() -> KnobDecision | None:
-    """knobs: the decision of the current step (None with another policy)."""
-    if _active is not None and _active.cfg.policy == "knobs":
+    """knobs: the decision of the current step, for the format rule (None
+    with another policy or ``ACT=0``)."""
+    if _active is not None and _active._acting:
         return _active.decision
     return None
 
