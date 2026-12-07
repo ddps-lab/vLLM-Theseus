@@ -84,13 +84,16 @@ on this rank (see ``_decide``):
   least accurate format (the communication code reports both sizes).
 
 The first case that holds: (1) ``K_need <= K_gap``, (2) ``<= K_gap + K_slack``,
-(3) ``<= K_gap + K_slack + D_cut``, (4) beyond. Beyond the room a step takes
-``K_slack * (1 - r)`` (``r``: the smallest TTFT slack of the requests waiting,
-over ``TTFT_MS``, within 0..1) or what the deadlines need, whichever is more,
-the excess over ``K_slack`` as ``ON_CONFLICT`` says. In cases 3 and 4 the
-format rule gets the bytes the partial sums have to shrink by
-(``decision().cut``). With ``VLLM_NIXL_KV_PULL_PACE_ACT=0`` the values are
-only computed and logged, and the pieces are those of ``slo``.
+(3) ``<= K_gap + K_slack + D_cut``, (4) beyond. Beyond the room a step takes,
+in even shares over its receives: (1) ``K_slack * (1 - r)`` (``r``: the
+smallest TTFT slack of the requests that can still make their deadline, over
+``TTFT_MS``, within 0..1), (2) that or ``K_need - K_gap``, whichever is more,
+(3) ``K_slack``, the format rule making the rest of the room
+(``decision().cut``: the bytes the partial sums have to shrink by), (4)
+``K_slack``, or with ``ON_CONFLICT=ttft`` what the deadlines need beyond the
+least accurate format. Requests that cannot make their deadline go after the
+others. With ``VLLM_NIXL_KV_PULL_PACE_ACT=0`` the values are only computed
+and logged, and the pieces are those of ``slo``.
 
 Policies for comparison: ``fixed:<bytes>`` posts that many bytes at every
 receive; ``ratio:<fraction>[:<every>]`` posts that fraction of the request's
@@ -525,12 +528,14 @@ class PullPacer:
         need = 0.0
         upto = 0
         least: float | None = None
+        late: set[str] = set()
         for rid in order:
             # Time left before the step that gives the first token.
             left = self._deadline_raw.get(rid, now) - step - now
             margin = left - left_bytes[rid] / rate
             if margin < 0:
                 # It cannot make its deadline any more: room only.
+                late.add(rid)
                 continue
             upto += left_bytes[rid]
             need = max(need, upto / max(int(left / step), 1))
@@ -545,7 +550,19 @@ class PullPacer:
             case = 3
         else:
             case = 4
+        # Beyond the room: the TPOT slack as far as the TTFT is short of it,
+        # at least what the deadlines need; past the slack the format makes
+        # the room (case 3), and past the least accurate format ON_CONFLICT
+        # says which SLO gives (case 4).
         extra = slack * (1.0 - ratio)
+        if case == 2:
+            extra = max(extra, need - gap)
+        elif case == 3:
+            extra = slack
+        elif case == 4:
+            extra = slack
+            if cfg.on_conflict == "ttft":
+                extra = max(need - gap - cut_max, slack)
         cut = max(need - gap - slack, 0.0) + max(step - cfg.tpot_s, 0.0) * rate
         d = self.decision
         d.steps += 1
@@ -556,9 +573,18 @@ class PullPacer:
         d.waiting = len(left_bytes)
         if self._acting:
             self._need = need
-            self._extra_left = slack
-            self._extra_at_begin = slack
+            self._extra_left = extra
+            self._extra_at_begin = extra
             self._extra_plan_left = extra
+            measured = len(self._steps_adj) >= min(_STEP_SAMPLES_MIN, cfg.step_window)
+            if case == 4 and measured:
+                self.conflicts += 1
+            if late and len(late) < len(left_bytes):
+                # The requests that can still make their deadline go first.
+                self._reads = deque(
+                    [r for r in self._reads if r.request_id not in late]
+                    + [r for r in self._reads if r.request_id in late]
+                )
 
     def _finish_knob_step(self) -> None:
         """knobs: ``K_gap`` and the partial-sum bytes of a step with receives
@@ -737,11 +763,15 @@ class PullPacer:
         """slo: what a piece takes: the idle room, or more when the deadlines
         need it (an even share of what the step still owes over the receives
         left), the excess within the TPOT slack unless the TTFT wins.
-        knobs (acting): at least an even share of the planned extra."""
+        knobs (acting): the room and an even share of the step's planned extra
+        (``_decide``)."""
         room_bytes = max(room_bytes, 0.0)
         receives_left = max(receives_left, 1)
-        share = max(self._need - self._step_posted, 0.0) / receives_left
-        extra = max(self._extra_plan_left / receives_left, share - room_bytes)
+        if self._acting:
+            extra = self._extra_plan_left / receives_left
+        else:
+            share = max(self._need - self._step_posted, 0.0) / receives_left
+            extra = share - room_bytes
         self._piece_room = room_bytes
         if extra <= 0:
             return room_bytes
