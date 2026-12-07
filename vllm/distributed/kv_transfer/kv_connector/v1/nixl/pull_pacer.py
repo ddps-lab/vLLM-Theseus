@@ -69,12 +69,36 @@ to its deadline takes the TPOT slack. Nothing is fixed in advance: the step
 time, the idle time and the rate are the measured ones. ``late_steps`` and
 ``max_steps`` do not apply.
 
+[theseus plan22] ``knobs``: the pieces of ``slo``, with what a step takes
+decided at its start from four byte amounts of the previous step, all measured
+on this rank (see ``_decide``):
+
+* ``K_gap``: the room of every receive of the step (taken even without KV
+  waiting), what the step can take without getting longer.
+* ``K_need``: what the TTFT deadlines need, as in ``slo``, without the
+  requests that cannot make their deadline any more (they take room only).
+* ``K_slack``: (``TPOT_MS`` - step time) at the arrival rate, the step time
+  being the largest of the last ``STEP_WINDOW`` steps less what this rank took
+  beyond the room in each.
+* ``D_cut``: by how much the partial sums of the step would shrink in the
+  least accurate format (the communication code reports both sizes).
+
+The first case that holds: (1) ``K_need <= K_gap``, (2) ``<= K_gap + K_slack``,
+(3) ``<= K_gap + K_slack + D_cut``, (4) beyond. Beyond the room a step takes
+``K_slack * (1 - r)`` (``r``: the smallest TTFT slack of the requests waiting,
+over ``TTFT_MS``, within 0..1) or what the deadlines need, whichever is more,
+the excess over ``K_slack`` as ``ON_CONFLICT`` says. In cases 3 and 4 the
+format rule gets the bytes the partial sums have to shrink by
+(``decision().cut``). With ``VLLM_NIXL_KV_PULL_PACE_ACT=0`` the values are
+only computed and logged, and the pieces are those of ``slo``.
+
 Policies for comparison: ``fixed:<bytes>`` posts that many bytes at every
 receive; ``ratio:<fraction>[:<every>]`` posts that fraction of the request's
 KV at every ``<every>``-th receive (a fixed share per layer). Neither looks at
 the computation time or posts while waiting.
 """
 
+import dataclasses
 import os
 import time
 from collections import deque
@@ -104,10 +128,14 @@ def _env_float(name: str, default: float) -> float:
 class PacerConfig:
     """``VLLM_NIXL_KV_PULL_PACE`` and its companions.
 
-    * ``VLLM_NIXL_KV_PULL_PACE``: unset (off), ``gap``, ``slo``,
+    * ``VLLM_NIXL_KV_PULL_PACE``: unset (off), ``gap``, ``slo``, ``knobs``,
       ``fixed:<bytes>`` or ``ratio:<fraction>[:<every>]``.
     * ``VLLM_NIXL_KV_PULL_PACE_TTFT_MS``, ``VLLM_NIXL_KV_PULL_PACE_TPOT_MS``
-      (``slo``, required): the SLOs.
+      (``slo``, ``knobs``, required): the SLOs.
+    * ``VLLM_NIXL_KV_PULL_PACE_STEP_WINDOW`` (8, ``knobs``): steps whose
+      largest time is the step time.
+    * ``VLLM_NIXL_KV_PULL_PACE_ACT`` (1, ``knobs``): 0 computes and logs the
+      decisions but posts as ``slo``.
     * ``VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT`` (``ttft``): which SLO wins when a
       deadline needs more than the TPOT slack carries (``ttft`` or ``tpot``).
     * ``VLLM_NIXL_KV_PULL_PACE_GBPS`` (1.0): inbound rate assumed until pieces
@@ -139,14 +167,18 @@ class PacerConfig:
         ttft_s: float = 0.0,
         tpot_s: float = 0.0,
         on_conflict: str = "ttft",
+        step_window: int = 8,
+        act: bool = True,
     ) -> None:
-        if policy not in ("gap", "slo", "fixed", "ratio"):
+        if policy not in ("gap", "slo", "knobs", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
-        if policy == "slo" and (ttft_s <= 0 or tpot_s <= 0):
+        if policy in ("slo", "knobs") and (ttft_s <= 0 or tpot_s <= 0):
             raise ValueError(
-                "VLLM_NIXL_KV_PULL_PACE=slo needs VLLM_NIXL_KV_PULL_PACE_TTFT_MS "
-                "and VLLM_NIXL_KV_PULL_PACE_TPOT_MS > 0"
+                f"VLLM_NIXL_KV_PULL_PACE={policy} needs "
+                "VLLM_NIXL_KV_PULL_PACE_TTFT_MS and VLLM_NIXL_KV_PULL_PACE_TPOT_MS > 0"
             )
+        if step_window < 1:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_STEP_WINDOW must be >= 1")
         if on_conflict not in ("ttft", "tpot"):
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT must be ttft or tpot")
         if policy == "fixed" and fixed_bytes <= 0:
@@ -168,11 +200,19 @@ class PacerConfig:
         self.ttft_s = ttft_s
         self.tpot_s = tpot_s
         self.on_conflict = on_conflict
+        self.step_window = step_window
+        self.act = act
 
     @property
     def paced_in_gaps(self) -> bool:
-        """Whether pieces follow the receives and the waits (``gap``, ``slo``)."""
-        return self.policy in ("gap", "slo")
+        """Whether pieces follow the receives and the waits (``gap``, ``slo``,
+        ``knobs``)."""
+        return self.policy in ("gap", "slo", "knobs")
+
+    @property
+    def by_deadline(self) -> bool:
+        """Whether the TTFT deadlines set the amount (``slo``, ``knobs``)."""
+        return self.policy in ("slo", "knobs")
 
     @classmethod
     def from_env(cls) -> "PacerConfig | None":
@@ -195,6 +235,8 @@ class PacerConfig:
             ttft_s=_env_float(prefix + "TTFT_MS", 0) * 1e-3,
             tpot_s=_env_float(prefix + "TPOT_MS", 0) * 1e-3,
             on_conflict=os.environ.get(prefix + "ON_CONFLICT", "ttft"),
+            step_window=int(_env_float(prefix + "STEP_WINDOW", 8)),
+            act=os.environ.get(prefix + "ACT", "1") != "0",
         )
 
 
@@ -204,6 +246,27 @@ _RATE_MIN_BYTES = 256 * 1024
 _STEP_SAMPLES_MIN = 4
 # Seconds between two looks at the piece in flight while waiting.
 _POLL_EVERY_S = 50e-6
+
+
+@dataclasses.dataclass
+class KnobDecision:
+    """``knobs``: what a step decided at its start. Bytes unless noted; the
+    measured amounts are those of the previous step with receives."""
+
+    steps: int = 0
+    step_time: float = 0.0  # s, in use
+    last_step: float = 0.0  # s, measured
+    last_extra: int = 0  # taken beyond the room in the previous step
+    need: int = 0  # K_need
+    gap: int = 0  # K_gap
+    slack: int = 0  # K_slack
+    combine: int = 0  # D
+    cut_max: int = 0  # D_cut
+    case: int = 0  # 1..4, 0 before the first decision
+    ttft_ratio: float = 1.0  # r
+    extra: int = 0  # K_slack * (1 - r)
+    cut: int = 0  # by how much the partial sums should shrink
+    waiting: int = 0  # requests waiting
 
 
 class PullPacer:
@@ -269,6 +332,26 @@ class PullPacer:
         self._extra_left = 0.0
         self._extra_at_begin = 0.0
         self._conflict_counted = False
+        # knobs: the deadlines themselves (clock seconds, no step taken off),
+        # the step times less what this rank took beyond the room, and what
+        # the current step has received (partial-sum bytes, as sent and in the
+        # least accurate format) and taken beyond the room. Decided at the
+        # start of a step from the previous step with receives.
+        self._knobs = config.policy == "knobs"
+        self._acting = self._knobs and config.act
+        self._deadline_raw: dict[str, float] = {}
+        self._steps_adj: deque[float] = deque(maxlen=config.step_window)
+        self._step_inbound: list[float] = []
+        self._step_last_inbound: float | None = None
+        self._step_combine = 0.0
+        self._step_combine_low = 0.0
+        self._step_extra_posted = 0
+        self._piece_room: float | None = None
+        self._prev_gap = 0.0
+        self._prev_combine = 0.0
+        self._prev_combine_low = 0.0
+        self._extra_plan_left = 0.0
+        self.decision = KnobDecision()
         # Counters for the log.
         self.pieces = 0
         self.posted_bytes = 0
@@ -280,7 +363,7 @@ class PullPacer:
     # -- queue -------------------------------------------------------------
 
     def add(self, read: PendingRead) -> None:
-        if self.cfg.policy == "slo":
+        if self.cfg.by_deadline:
             self._add_by_deadline(read)
         else:
             self._reads.append(read)
@@ -289,18 +372,22 @@ class PullPacer:
         self._totals[read.request_id] = total
 
     def _add_by_deadline(self, read: PendingRead) -> None:
-        """slo: queue ``read`` after every read due no later than it."""
+        """slo, knobs: queue ``read`` after every read due no later than it."""
         request_id = read.request_id
         if request_id not in self._deadline:
             start = getattr(read, "ttft_start", None)
             left = self.cfg.ttft_s
             if start is not None:
                 left += start - self._wall()
+            now = self._clock()
             # The first token needs one more step once the KV is in.
-            self._deadline[request_id] = self._clock() + left - self.step_time
-        due = self._deadline[request_id]
+            self._deadline[request_id] = now + left - self.step_time
+            if self._knobs:
+                self._deadline_raw[request_id] = now + left
+        order = self._deadline_raw if self._acting else self._deadline
+        due = order[request_id]
         at = len(self._reads)
-        while at and self._deadline.get(self._reads[at - 1].request_id, due) > due:
+        while at and order.get(self._reads[at - 1].request_id, due) > due:
             at -= 1
         self._reads.insert(at, read)
 
@@ -312,6 +399,7 @@ class PullPacer:
         self._age.pop(request_id, None)
         self._totals.pop(request_id, None)
         self._deadline.pop(request_id, None)
+        self._deadline_raw.pop(request_id, None)
 
     def clear(self) -> None:
         self._reads.clear()
@@ -319,6 +407,7 @@ class PullPacer:
         self._totals.clear()
         self._flying.clear()
         self._deadline.clear()
+        self._deadline_raw.clear()
 
     @property
     def step_time(self) -> float:
@@ -328,6 +417,20 @@ class PullPacer:
             return self.cfg.tpot_s
         ordered = sorted(self._steps)
         return ordered[len(ordered) // 2]
+
+    @property
+    def knob_step_time(self) -> float:
+        """knobs: the step time in use, the largest of the recent ones less
+        what this rank took beyond the room (the TPOT SLO until there are a
+        few)."""
+        if len(self._steps_adj) < min(_STEP_SAMPLES_MIN, self.cfg.step_window):
+            return self.cfg.tpot_s
+        return max(self._steps_adj)
+
+    @property
+    def step_had_receives(self) -> bool:
+        """Whether the step that ended last had receives."""
+        return self._last_had_gaps
 
     @property
     def step_need(self) -> int:
@@ -365,14 +468,24 @@ class PullPacer:
         self._step_posted = 0
         if self._last_begin is not None and self._last_had_gaps:
             self._steps.append(now - self._last_begin)
+            if self._knobs:
+                # What this rank took beyond the room made the step longer.
+                last = now - self._last_begin
+                self.decision.last_step = last
+                self.decision.last_extra = self._step_extra_posted
+                adjusted = last - self._step_extra_posted / self.rate
+                self._steps_adj.append(max(adjusted, 1e-6))
+        self._step_extra_posted = 0
         self._last_begin = now
         self._step_t0 = now
         self._gap_t = None
         self._gap_i = 0
         self._waiting = False
         self._quota = None
-        if self.cfg.policy == "slo":
+        if self.cfg.by_deadline:
             self._plan_step(now)
+        if self._knobs:
+            self._decide(now)
         if self._reads and self.cfg.paced_in_gaps and not self._busy(late=False):
             # Every receive of the step is still ahead of this piece.
             self._boundary_piece(_low(self._first_gaps), self._gaps_per_step + 1)
@@ -394,7 +507,80 @@ class PullPacer:
             need = max(need, upto / max(int((due - now) / step), 1))
         self._need = need
 
-    def on_gap(self, inbound_bytes: int) -> None:
+    def _decide(self, now: float) -> None:
+        """knobs: the four amounts, the case and what follows from them (see
+        the module docstring); with ``act`` they replace the plan of ``slo``.
+        """
+        cfg = self.cfg
+        rate = self.rate
+        step = self.knob_step_time
+        slack = max(cfg.tpot_s - step, 0.0) * rate
+        gap = self._prev_gap
+        # Requests in deadline order, each with all its KV still to come.
+        left_bytes: dict[str, int] = {}
+        for read in self._reads:
+            rid = read.request_id
+            left_bytes[rid] = left_bytes.get(rid, 0) + read.remaining_bytes
+        order = sorted(left_bytes, key=lambda r: self._deadline_raw.get(r, now))
+        need = 0.0
+        upto = 0
+        least: float | None = None
+        for rid in order:
+            # Time left before the step that gives the first token.
+            left = self._deadline_raw.get(rid, now) - step - now
+            margin = left - left_bytes[rid] / rate
+            if margin < 0:
+                # It cannot make its deadline any more: room only.
+                continue
+            upto += left_bytes[rid]
+            need = max(need, upto / max(int(left / step), 1))
+            least = margin if least is None else min(least, margin)
+        ratio = 1.0 if least is None else min(max(least / cfg.ttft_s, 0.0), 1.0)
+        cut_max = max(self._prev_combine - self._prev_combine_low, 0.0)
+        if need <= gap:
+            case = 1
+        elif need <= gap + slack:
+            case = 2
+        elif need <= gap + slack + cut_max:
+            case = 3
+        else:
+            case = 4
+        extra = slack * (1.0 - ratio)
+        cut = max(need - gap - slack, 0.0) + max(step - cfg.tpot_s, 0.0) * rate
+        d = self.decision
+        d.steps += 1
+        d.step_time = step
+        d.need, d.gap, d.slack = int(need), int(gap), int(slack)
+        d.combine, d.cut_max = int(self._prev_combine), int(cut_max)
+        d.case, d.ttft_ratio, d.extra, d.cut = case, ratio, int(extra), int(cut)
+        d.waiting = len(left_bytes)
+        if self._acting:
+            self._need = need
+            self._extra_left = slack
+            self._extra_at_begin = slack
+            self._extra_plan_left = extra
+
+    def _finish_knob_step(self) -> None:
+        """knobs: ``K_gap`` and the partial-sum bytes of a step with receives
+        (the room of each receive with the measurements at the step's end)."""
+        cfg = self.cfg
+        rate = self.rate
+        gap = 0.0
+        own = _low(self._own)
+        if own is not None:
+            per = own + cfg.wait_share * (_low(self._waits) or 0.0) - cfg.margin_s
+            gap = sum(max(per - b / rate, 0.0) for b in self._step_inbound)
+        window = _low(self._boundaries)
+        if self._step_last_inbound is not None and window is not None:
+            last = self._step_last_inbound
+            gap += max(window - 2 * cfg.margin_s - last / rate, 0.0)
+        self._prev_gap = gap * rate
+        self._prev_combine = self._step_combine
+        self._prev_combine_low = self._step_combine_low
+
+    def on_gap(self, inbound_bytes: int, lowest_bytes: int | None = None) -> None:
+        """``inbound_bytes`` just received; ``lowest_bytes``: what they would
+        have been in the least accurate format (None: no other format)."""
         now = self._clock()
         if self._gap_t is None and self._boundary_quiet:
             if self._step_t0 is not None:
@@ -413,6 +599,15 @@ class PullPacer:
         if last:
             self._prev_last_gap_t = now
             self._boundary_quiet = True
+        if self._knobs:
+            self._step_combine += inbound_bytes
+            self._step_combine_low += (
+                inbound_bytes if lowest_bytes is None else lowest_bytes
+            )
+            if last:
+                self._step_last_inbound = self._inbound
+            else:
+                self._step_inbound.append(self._inbound)
         if not self._reads:
             return
         cfg = self.cfg
@@ -440,7 +635,7 @@ class PullPacer:
                 left = max(self._gaps_per_step - self._gap_i, 1)
                 self._quota = max(self.waiting_bytes / left, 64 * 1024)
             own = _low(self._own)
-            if own is None and cfg.policy != "slo":
+            if own is None and not cfg.by_deadline:
                 return
             room = 0.0
             if own is not None:
@@ -448,7 +643,7 @@ class PullPacer:
                 room = own + cfg.wait_share * wait - cfg.margin_s - ahead
                 room -= self._inbound / self.rate
             head = self._reads[0].request_id
-            if cfg.policy == "slo":
+            if cfg.by_deadline:
                 # This receive and the ones after it share what is still due.
                 self._take(self._slo_amount(room * self.rate, left + 1))
             elif self._quota and self._age.get(head, 0) >= cfg.late_steps:
@@ -485,6 +680,12 @@ class PullPacer:
             self._flying_small = True
 
     def on_step_end(self) -> None:
+        if self._knobs:
+            if self._gap_i:
+                self._finish_knob_step()
+            self._step_inbound.clear()
+            self._step_last_inbound = None
+            self._step_combine = self._step_combine_low = 0.0
         if self._gap_i:
             self._gaps_per_step = self._gap_i
         elif self._reads:
@@ -495,7 +696,7 @@ class PullPacer:
             self._age[request_id] = self._age.get(request_id, 0) + 1
         # slo: the deadlines bound the wait instead.
         while (
-            self.cfg.policy != "slo"
+            not self.cfg.by_deadline
             and self._reads
             and self._age.get(self._reads[0].request_id, 0) >= self.cfg.max_steps
         ):
@@ -524,10 +725,10 @@ class PullPacer:
         room = 0.0
         if window is not None:
             room = window - 2 * self.cfg.margin_s - self._inbound / self.rate
-        elif self.cfg.policy != "slo":
+        elif not self.cfg.by_deadline:
             return
         nbytes = room * self.rate
-        if self.cfg.policy == "slo":
+        if self.cfg.by_deadline:
             nbytes = self._slo_amount(nbytes, receives_left)
         if self._post(nbytes):
             self._boundary_quiet = False
@@ -535,10 +736,13 @@ class PullPacer:
     def _slo_amount(self, room_bytes: float, receives_left: int) -> float:
         """slo: what a piece takes: the idle room, or more when the deadlines
         need it (an even share of what the step still owes over the receives
-        left), the excess within the TPOT slack unless the TTFT wins."""
+        left), the excess within the TPOT slack unless the TTFT wins.
+        knobs (acting): at least an even share of the planned extra."""
         room_bytes = max(room_bytes, 0.0)
-        share = max(self._need - self._step_posted, 0.0) / max(receives_left, 1)
-        extra = share - room_bytes
+        receives_left = max(receives_left, 1)
+        share = max(self._need - self._step_posted, 0.0) / receives_left
+        extra = max(self._extra_plan_left / receives_left, share - room_bytes)
+        self._piece_room = room_bytes
         if extra <= 0:
             return room_bytes
         if extra > self._extra_left:
@@ -549,6 +753,7 @@ class PullPacer:
             if self.cfg.on_conflict == "tpot":
                 extra = self._extra_left
         self._extra_left = max(self._extra_left - extra, 0.0)
+        self._extra_plan_left = max(self._extra_plan_left - extra, 0.0)
         amount = room_bytes + extra
         if self._quota is not None:
             self._quota = max(self._quota, amount)
@@ -576,6 +781,7 @@ class PullPacer:
 
     def _post(self, budget: float) -> int:
         """Post up to ``budget`` bytes of the first read; returns the bytes."""
+        room, self._piece_room = self._piece_room, None
         if not self._reads or budget <= 0:
             return 0
         read = self._reads[0]
@@ -591,11 +797,16 @@ class PullPacer:
                 self._age.pop(read.request_id, None)
                 self._totals.pop(read.request_id, None)
                 due = self._deadline.pop(read.request_id, None)
+                raw = self._deadline_raw.pop(read.request_id, None)
+                if self._acting and raw is not None:
+                    due = raw - self.knob_step_time
                 if due is not None and self._clock() > due:
                     self.missed += 1
         self.pieces += 1
         self.posted_bytes += nbytes
         self._step_posted += nbytes
+        if room is not None:
+            self._step_extra_posted += max(nbytes - int(room), 0)
         self._late_counted = False
         self._flying_small = False
         return nbytes
@@ -617,10 +828,18 @@ def set_active(pacer: PullPacer | None) -> None:
     _active = pacer
 
 
-def on_inbound_gap(nbytes: int) -> None:
-    """It has just received the ``nbytes`` it waited for and goes on to compute."""
+def on_inbound_gap(nbytes: int, lowest_nbytes: int | None = None) -> None:
+    """It has just received the ``nbytes`` it waited for and goes on to compute
+    (``lowest_nbytes``: their size in the least accurate format, if any)."""
     if _active is not None:
-        _active.on_gap(nbytes)
+        _active.on_gap(nbytes, lowest_nbytes)
+
+
+def decision() -> KnobDecision | None:
+    """knobs: the decision of the current step (None with another policy)."""
+    if _active is not None and _active.cfg.policy == "knobs":
+        return _active.decision
+    return None
 
 
 def on_inbound_wait() -> None:

@@ -101,7 +101,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             logger.info(
                 "Paced KV pull: policy=%s start=%.2f Gbps fixed=%d B ratio=%.3f/%d "
                 "margin=%.0f us wait_share=%.2f small=%d B late_steps=%d max_steps=%d "
-                "ttft=%.0f ms tpot=%.1f ms on_conflict=%s",
+                "ttft=%.0f ms tpot=%.1f ms on_conflict=%s step_window=%d act=%s",
                 pace.policy,
                 pace.rate * 8 / 1e9,
                 pace.fixed_bytes,
@@ -115,6 +115,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 pace.ttft_s * 1e3,
                 pace.tpot_s * 1e3,
                 pace.on_conflict,
+                pace.step_window,
+                pace.act,
             )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
@@ -151,9 +153,19 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if (waiting or pacer.pieces != before) and (log := kv_readlog()) is not None:
             log.note(4, pacer.pieces, pacer.posted_bytes, pacer.waiting_bytes)
             log.note(5, int(pacer.rate), pacer.late, pacer.flushes)
-            if pacer.cfg.policy == "slo":
+            if pacer.cfg.by_deadline:
                 log.note(6, pacer.step_need, pacer.step_posted, pacer.conflicts)
                 log.note(7, int(pacer.step_time * 1e6), pacer.step_extra, pacer.missed)
+        if (
+            pacer.cfg.policy == "knobs"
+            and pacer.step_had_receives
+            and (log := kv_readlog()) is not None
+        ):
+            d = pacer.decision
+            log.note(8, int(d.step_time * 1e6), int(d.last_step * 1e6), d.last_extra)
+            log.note(9, d.need, d.gap, d.slack)
+            log.note(10, d.combine, d.cut_max, d.case)
+            log.note(11, int(d.ttft_ratio * 1e6), d.cut, d.waiting)
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):
         if self._pacer is not None:

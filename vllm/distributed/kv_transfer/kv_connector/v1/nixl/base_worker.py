@@ -105,6 +105,14 @@ logger = init_logger(__name__)
 #   kind 7: a = step time in use (us), b = bytes the TPOT slack allowed beyond
 #           the idle time, c = requests whose last piece was posted after
 #           their deadline so far
+# and with the ``knobs`` policy, at the end of every step with receives, what
+# the step decided at its start (amounts of the previous step with receives):
+#   kind 8:  a = step time in use (us), b = previous step measured (us),
+#            c = bytes the previous step took beyond the room
+#   kind 9:  a = K_need, b = K_gap, c = K_slack (bytes)
+#   kind 10: a = partial-sum bytes D, b = D_cut, c = case (1..4)
+#   kind 11: a = smallest TTFT slack ratio r * 1e6, b = bytes the partial sums
+#            should shrink by, c = requests waiting
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 
