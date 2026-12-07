@@ -98,6 +98,13 @@ logger = init_logger(__name__)
 #   kind 4: a = pieces posted so far, b = bytes posted so far, c = bytes waiting
 #   kind 5: a = arrival rate in use (B/s), b = pieces found late so far,
 #           c = times everything waiting was posted at once
+# and with the ``slo`` policy:
+#   kind 6: a = bytes the step needed for the TTFT deadlines, b = bytes it
+#           posted, c = steps so far whose deadlines needed more than the
+#           TPOT slack (counted once the step time is measured)
+#   kind 7: a = step time in use (us), b = bytes the TPOT slack allowed beyond
+#           the idle time, c = requests whose last piece was posted after
+#           their deadline so far
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 

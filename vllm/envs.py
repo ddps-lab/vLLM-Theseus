@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     VLLM_USE_MODELSCOPE: bool = False
     VLLM_USE_FASTOKENS: bool = False
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
+    VLLM_SHM_BUSY_LOOP_S: float | None = None
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
     VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE: int = 256
@@ -710,6 +711,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Interval in seconds to log a warning message when the ring buffer is full
     "VLLM_RINGBUFFER_WARNING_INTERVAL": lambda: int(
         os.environ.get("VLLM_RINGBUFFER_WARNING_INTERVAL", "60")
+    ),
+    # Seconds a shared memory ring buffer reader keeps spinning (sched_yield)
+    # after its last read before it sleeps, at most 10 ms at a time, until
+    # the writer's notification. Unset: spin for 1 s, then sleep until the
+    # notification. 0: always sleep, which frees the CPU (and the GIL).
+    "VLLM_SHM_BUSY_LOOP_S": lambda: (
+        float(os.environ["VLLM_SHM_BUSY_LOOP_S"])
+        if "VLLM_SHM_BUSY_LOOP_S" in os.environ
+        else None
     ),
     # path to cudatoolkit home directory, under which should be bin, include,
     # and lib directories.
@@ -2112,6 +2122,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
+        "VLLM_SHM_BUSY_LOOP_S",
         "VLLM_DEBUG_DUMP_PATH",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
