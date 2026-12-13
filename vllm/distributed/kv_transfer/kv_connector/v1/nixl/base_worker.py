@@ -116,6 +116,12 @@ logger = init_logger(__name__)
 #   kind 12: a = format position the step used, b = the one it wanted (-1:
 #            no kv_slo format rule), c = idle engine time left out of the
 #            previous step (us)
+# and with ``VLLM_NIXL_KV_PULL_PACE_D_NOW=1`` (``D`` from the step's tokens):
+#   kind 13: a = the step's tokens (-1: not known), b = partial-sum bytes the
+#            previous step with receives measured, c = TPOT_MS at the arrival
+#            rate less D (bytes, logged only)
+#   kind 14: a = step time K_slack used (us), b = tokens of the previous step
+#            with receives (-1: not known), c = 1 if D came from the tokens
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 

@@ -195,6 +195,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): newly finished request blocks to be matched
         # against pending D registrations on the P worker.
         self.push_finished_blocks: dict[ReqId, BlockIds] = {}
+        # [theseus plan22] Tokens this step schedules on this engine (None:
+        # not known). The paced pull's ``knobs`` policy sizes the step's
+        # partial sums from it (``VLLM_NIXL_KV_PULL_PACE_D_NOW``).
+        self.step_tokens: int | None = None
 
     def _add_new_req(
         self,

@@ -101,7 +101,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             logger.info(
                 "Paced KV pull: policy=%s start=%.2f Gbps fixed=%d B ratio=%.3f/%d "
                 "margin=%.0f us wait_share=%.2f small=%d B late_steps=%d max_steps=%d "
-                "ttft=%.0f ms tpot=%.1f ms on_conflict=%s step_window=%d act=%s",
+                "ttft=%.0f ms tpot=%.1f ms on_conflict=%s step_window=%d act=%s "
+                "d_now=%s",
                 pace.policy,
                 pace.rate * 8 / 1e9,
                 pace.fixed_bytes,
@@ -117,6 +118,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 pace.on_conflict,
                 pace.step_window,
                 pace.act,
+                pace.d_now,
             )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
@@ -167,6 +169,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             log.note(10, d.combine, d.cut_max, d.case)
             log.note(11, int(d.ttft_ratio * 1e6), d.cut, d.waiting)
             log.note(12, d.position, d.want, int(d.idle * 1e6))
+            if pacer.cfg.d_now:
+                log.note(13, d.tokens, d.measured_combine, d.bound)
+                log.note(14, int(d.slack_step * 1e6), d.prev_tokens, int(d.from_tokens))
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):
         if self._pacer is not None:
@@ -250,7 +255,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._send_heartbeats(metadata)
 
         if self._pacer is not None:
-            self._pacer.on_step_begin()
+            self._pacer.on_step_begin(metadata.step_tokens)
 
     def _is_turn2_read_expired(self, meta: ReqMeta) -> bool:
         """Whether D's cached blocks for this turn-2 readback have (nearly) expired."""

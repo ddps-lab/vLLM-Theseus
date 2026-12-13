@@ -421,6 +421,8 @@ class NixlBaseConnectorScheduler:
         meta.reqs_to_send = self._reqs_need_send
         meta.reqs_in_batch = self._reqs_in_batch
         meta.reqs_not_processed = self._reqs_not_processed
+        # [theseus plan22] For the paced pull: the step's tokens.
+        meta.step_tokens = scheduler_output.total_num_scheduled_tokens
 
         # Package heartbeats, throttled by heartbeat_interval.
         if self._heartbeat_by_engine:

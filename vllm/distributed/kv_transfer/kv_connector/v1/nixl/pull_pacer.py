@@ -103,6 +103,16 @@ partial sums also goes to the request router as one UDP datagram
 (``<REPORT_ID> <pid> <step> <case> <bytes of KV waiting>``), which keeps new
 requests from a node from its case 4 to its next case 1 or 2.
 
+With ``VLLM_NIXL_KV_PULL_PACE_D_NOW=1`` the partial sums of the step are
+sized from its tokens (``on_step_begin(tokens)``, the scheduler's count): the
+previous step's bytes per token, in the format it used and in the least
+accurate one, times this step's tokens give ``D`` and ``D_cut``, and the step
+time for ``K_slack`` is the largest of the recent step times each moved by
+(``D`` - its own partial sums) at the arrival rate. ``K_gap``, the step time
+for ``K_need`` and the last step's overrun stay the measured ones: the idle
+time of the link does not change with the partial sums. ``TPOT_MS`` at the
+arrival rate less ``D`` is logged next to them (not used).
+
 A step whose end is more than ``TPOT_MS`` before the next step's start was
 followed by an idle engine: its time is its own length plus the low value of
 the recent times between steps.
@@ -159,6 +169,9 @@ class PacerConfig:
       ``K_slack * (1 - r)`` ahead of the deadlines in cases 1 and 2.
     * ``VLLM_NIXL_KV_PULL_PACE_SLACK`` (1, ``knobs``): 0 spends no TPOT slack
       on KV (the logged ``K_slack`` and the format rule keep the measured one).
+    * ``VLLM_NIXL_KV_PULL_PACE_D_NOW`` (0, ``knobs``): 1 sizes the step's
+      partial sums from its tokens (``D``, ``D_cut`` and the step time of
+      ``K_slack``) instead of the previous step's.
     * ``VLLM_NIXL_KV_PULL_PACE_GBPS`` (1.0): inbound rate assumed until pieces
       have been measured.
     * ``VLLM_NIXL_KV_PULL_PACE_MARGIN_US`` (200): left free at the end of the
@@ -197,6 +210,7 @@ class PacerConfig:
         report_id: str = "",
         prepull: bool = False,
         use_slack: bool = True,
+        d_now: bool = False,
     ) -> None:
         if policy not in ("gap", "slo", "knobs", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -246,6 +260,7 @@ class PacerConfig:
         self.act = act
         self.prepull = prepull
         self.use_slack = use_slack
+        self.d_now = d_now
 
     @property
     def paced_in_gaps(self) -> bool:
@@ -285,6 +300,7 @@ class PacerConfig:
             report_id=os.environ.get(prefix + "REPORT_ID", ""),
             prepull=os.environ.get(prefix + "PREPULL", "0") != "0",
             use_slack=os.environ.get(prefix + "SLACK", "1") != "0",
+            d_now=os.environ.get(prefix + "D_NOW", "0") != "0",
         )
 
 
@@ -320,6 +336,16 @@ class KnobDecision:
     # position in use and the one it wants (-1: no such rule).
     position: int = -1
     want: int = -1
+    # D_NOW: the step's tokens (-1: not known), those of the previous step
+    # with receives, its partial sums as measured, whether D came from the
+    # tokens, and the step time K_slack used (s).
+    tokens: int = -1
+    prev_tokens: int = -1
+    measured_combine: int = 0
+    from_tokens: bool = False
+    slack_step: float = 0.0
+    # TPOT_MS at the arrival rate less D (logged only).
+    bound: int = 0
 
 
 class PullPacer:
@@ -394,6 +420,11 @@ class PullPacer:
         self._acting = self._knobs and config.act
         self._deadline_raw: dict[str, float] = {}
         self._steps_adj: deque[float] = deque(maxlen=config.step_window)
+        # The partial sums of each step in ``_steps_adj``, and the tokens of
+        # the current step and of the previous step with receives.
+        self._steps_combine: deque[float] = deque(maxlen=config.step_window)
+        self._step_tokens: int | None = None
+        self._prev_tokens: int | None = None
         self._last_end: float | None = None
         self._betweens: deque[float] = deque(maxlen=64)
         self._step_inbound: list[float] = []
@@ -526,8 +557,10 @@ class PullPacer:
 
     # -- step structure ----------------------------------------------------
 
-    def on_step_begin(self) -> None:
+    def on_step_begin(self, tokens: int | None = None) -> None:
+        """A step begins; ``tokens``: what it schedules (None: not known)."""
         now = self._clock()
+        self._step_tokens = tokens
         self._step_posted = 0
         if self._last_begin is not None and self._last_had_gaps:
             self._steps.append(now - self._last_begin)
@@ -548,6 +581,7 @@ class PullPacer:
                 self.decision.last_extra = self._step_extra_posted
                 adjusted = last - self._step_extra_posted / self.rate
                 self._steps_adj.append(max(adjusted, 1e-6))
+                self._steps_combine.append(self._prev_combine)
         self._step_extra_posted = 0
         self._last_begin = now
         self._last_end = None
@@ -588,7 +622,23 @@ class PullPacer:
         cfg = self.cfg
         rate = self.rate
         step = self.knob_step_time
-        slack = max(cfg.tpot_s - step, 0.0) * rate
+        measured = len(self._steps_adj) >= min(_STEP_SAMPLES_MIN, cfg.step_window)
+        combine, combine_low = self._prev_combine, self._prev_combine_low
+        tokens, prev_tokens = self._step_tokens, self._prev_tokens
+        from_tokens = False
+        slack_step = step
+        if cfg.d_now and tokens is not None and prev_tokens:
+            # The previous step's bytes per token times this step's tokens;
+            # the step times move by the change of the partial sums only.
+            from_tokens = True
+            per_token = tokens / prev_tokens
+            combine, combine_low = combine * per_token, combine_low * per_token
+            if measured:
+                slack_step = max(
+                    t + (combine - c) / rate
+                    for t, c in zip(self._steps_adj, self._steps_combine)
+                )
+        slack = max(cfg.tpot_s - slack_step, 0.0) * rate
         gap = self._prev_gap
         # Requests in deadline order, each with all its KV still to come.
         left_bytes: dict[str, int] = {}
@@ -612,14 +662,13 @@ class PullPacer:
             need = max(need, upto / max(int(left / step), 1))
             least = margin if least is None else min(least, margin)
         ratio = 1.0 if least is None else min(max(least / cfg.ttft_s, 0.0), 1.0)
-        cut_max = max(self._prev_combine - self._prev_combine_low, 0.0)
+        cut_max = max(combine - combine_low, 0.0)
         # SLACK=0 leaves the TPOT slack to the format (the logged K_slack and
         # the format rule's raising keep the measured one).
         spend = slack if cfg.use_slack else 0.0
         # The format's cut: what the deadlines lack past the slack and the
         # last step's overrun of the TPOT SLO, a TPOT burst (the last step, not
         # ``step``: a long step stays among the recent ones and would cut again).
-        measured = len(self._steps_adj) >= min(_STEP_SAMPLES_MIN, cfg.step_window)
         over = max(self._steps_adj[-1] - cfg.tpot_s, 0.0) if measured else 0.0
         cut = max(need - gap - spend, 0.0) + over * rate
         if cut <= 0:
@@ -647,7 +696,12 @@ class PullPacer:
         d.steps += 1
         d.step_time = step
         d.need, d.gap, d.slack = int(need), int(gap), int(slack)
-        d.combine, d.cut_max = int(self._prev_combine), int(cut_max)
+        d.combine, d.cut_max = int(combine), int(cut_max)
+        d.tokens = -1 if tokens is None else tokens
+        d.prev_tokens = -1 if prev_tokens is None else prev_tokens
+        d.measured_combine = int(self._prev_combine)
+        d.from_tokens, d.slack_step = from_tokens, slack_step
+        d.bound = int(cfg.tpot_s * rate - combine)
         d.case, d.ttft_ratio, d.extra, d.cut = case, ratio, int(extra), int(cut)
         d.waiting = len(left_bytes)
         # Only a rank that receives partial sums (an AFD Attention rank).
@@ -688,6 +742,7 @@ class PullPacer:
         self._prev_gap = gap * rate
         self._prev_combine = self._step_combine
         self._prev_combine_low = self._step_combine_low
+        self._prev_tokens = self._step_tokens
 
     def on_gap(self, inbound_bytes: int, lowest_bytes: int | None = None) -> None:
         """``inbound_bytes`` just received; ``lowest_bytes``: what they would
