@@ -113,6 +113,33 @@ for ``K_need`` and the last step's overrun stay the measured ones: the idle
 time of the link does not change with the partial sums. ``TPOT_MS`` at the
 arrival rate less ``D`` is logged next to them (not used).
 
+With ``VLLM_NIXL_KV_PULL_PACE_MODEL`` the step time is also computed from
+the step's own inputs: the layer time is the largest of five terms, the
+Attention computation of the step's micro-batches, their FFN computation,
+their dispatches and their partial sums on the link, and one micro-batch's
+round of the four. A micro-batch's Attention takes ``T_ATTN_US`` (fixed, per
+token, per token of context) and its FFN computation ``T_FFN_US`` (fixed, per
+token an FFN rank gets: the tokens of every Attention rank times the FFN
+ranks a token visits, over the FFN ranks), both GPU and CPU time. The micro-
+batches and their tokens are the step's (the forward context), the context
+the scheduler's (split evenly), the bytes those of the previous step per token
+times this step's tokens (the communication code reports the dispatches, the
+rows and the ranks), at the arrival rate. The computed step time, times the
+mean of (measured step time / computed) over the last ``STEP_WINDOW`` steps
+(the step time less what this rank took beyond the room, against the
+computation with that step's measured bytes), is the step time; ``K_gap`` is
+that at the arrival rate less ``D``, times the mean of (measured ``K_gap`` /
+measured step time at the arrival rate less its partial sums). With ``on``
+(needs ``D_NOW=1``) these are what the decision uses: ``K_need``'s steps,
+``K_slack``, ``K_gap`` and the overrun (before four ratios: the step at
+``TPOT_MS``, no ``K_slack``, the measured ``K_gap``). The overrun's share of
+the cut follows the term that sets the layer time: the partial sums on the
+link take the overrun at the arrival rate, the round of a micro-batch that
+times the micro-batches (both leave ``K_avail`` short of the overrun too); a
+computation or the dispatches none, lowering the format does not shorten the
+step there, and new requests are kept away as in case 4 (the report says case
+4). With ``log`` they are only computed and logged next to the measured ones.
+
 A step whose end is more than ``TPOT_MS`` before the next step's start was
 followed by an idle engine: its time is its own length plus the low value of
 the recent times between steps.
@@ -151,6 +178,12 @@ def _env_float(name: str, default: float) -> float:
     return float(os.environ.get(name, default))
 
 
+def _env_floats(name: str) -> tuple[float, ...]:
+    """Comma-separated floats (empty: none)."""
+    spec = os.environ.get(name, "")
+    return tuple(float(v) for v in spec.split(",")) if spec else ()
+
+
 class PacerConfig:
     """``VLLM_NIXL_KV_PULL_PACE`` and its companions.
 
@@ -172,6 +205,12 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_D_NOW`` (0, ``knobs``): 1 sizes the step's
       partial sums from its tokens (``D``, ``D_cut`` and the step time of
       ``K_slack``) instead of the previous step's.
+    * ``VLLM_NIXL_KV_PULL_PACE_MODEL`` (unset, ``knobs``): ``log`` computes
+      the step time from the step's inputs and logs it, ``on`` (with
+      ``D_NOW=1``) decides with it; ``VLLM_NIXL_KV_PULL_PACE_T_ATTN_US``
+      (``<fixed>,<per token>,<per context token>``) and
+      ``VLLM_NIXL_KV_PULL_PACE_T_FFN_US`` (``<fixed>,<per token>``): a
+      micro-batch's computation, microseconds.
     * ``VLLM_NIXL_KV_PULL_PACE_GBPS`` (1.0): inbound rate assumed until pieces
       have been measured.
     * ``VLLM_NIXL_KV_PULL_PACE_MARGIN_US`` (200): left free at the end of the
@@ -211,6 +250,9 @@ class PacerConfig:
         prepull: bool = False,
         use_slack: bool = True,
         d_now: bool = False,
+        model: str = "",
+        t_attn: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        t_ffn: tuple[float, float] = (0.0, 0.0),
     ) -> None:
         if policy not in ("gap", "slo", "knobs", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -233,6 +275,18 @@ class PacerConfig:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE=ratio:<fraction> needs 0 < f <= 1")
         if link_gbps <= 0:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_GBPS must be positive")
+        if model not in ("", "log", "on"):
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_MODEL must be log or on")
+        if model and policy != "knobs":
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_MODEL needs the knobs policy")
+        if model == "on" and not d_now:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_MODEL=on needs D_NOW=1")
+        if model and (len(t_attn) != 3 or len(t_ffn) != 2 or not any(t_attn)):
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_MODEL needs VLLM_NIXL_KV_PULL_PACE_T_ATTN_US="
+                "<fixed>,<per token>,<per context token> and "
+                "VLLM_NIXL_KV_PULL_PACE_T_FFN_US=<fixed>,<per token>"
+            )
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
@@ -261,6 +315,9 @@ class PacerConfig:
         self.prepull = prepull
         self.use_slack = use_slack
         self.d_now = d_now
+        self.model = model
+        self.t_attn = tuple(v * 1e-6 for v in t_attn)
+        self.t_ffn = tuple(v * 1e-6 for v in t_ffn)
 
     @property
     def paced_in_gaps(self) -> bool:
@@ -301,6 +358,9 @@ class PacerConfig:
             prepull=os.environ.get(prefix + "PREPULL", "0") != "0",
             use_slack=os.environ.get(prefix + "SLACK", "1") != "0",
             d_now=os.environ.get(prefix + "D_NOW", "0") != "0",
+            model=os.environ.get(prefix + "MODEL", ""),
+            t_attn=_env_floats(prefix + "T_ATTN_US"),
+            t_ffn=_env_floats(prefix + "T_FFN_US"),
         )
 
 
@@ -346,6 +406,42 @@ class KnobDecision:
     slack_step: float = 0.0
     # TPOT_MS at the arrival rate less D (logged only).
     bound: int = 0
+    # MODEL: the step's micro-batches, MoE layers, tokens (padded) and context
+    # (-1: not known), rows a token sends, the term that sets the layer time
+    # (1..5, 0: not computed), the five terms of a layer (s), the computed
+    # step time (s), the two ratios and how many step ratios are in, the
+    # dispatch bytes; the step time, K_gap and K_slack from them; the overrun's
+    # share of the cut, the deadlines' (past K_avail), whether new requests
+    # wait for an overrun the format cannot take off; the measured candidates
+    # (step time, K_gap, K_slack, cut). At the step's end: the step computed
+    # with its measured bytes (s), its median own computation (s), its
+    # dispatch bytes and rows.
+    m: int = 0
+    layers: int = 0
+    mb_tokens: int = 0
+    context: int = -1
+    rows_per_token: float = 0.0
+    regime: int = 0
+    terms: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0)
+    calc: float = 0.0
+    ratio: float = 0.0
+    gap_ratio: float = 0.0
+    ratios: int = 0
+    dispatch: int = 0
+    model_step: float = 0.0
+    model_gap: int = 0
+    model_slack: int = 0
+    over_cut: int = 0
+    kv_cut: int = 0
+    hold: bool = False
+    old_step: float = 0.0
+    old_gap: int = 0
+    old_slack: int = 0
+    old_cut: int = 0
+    end_calc: float = 0.0
+    end_own: float = 0.0
+    end_dispatch: int = 0
+    end_rows: int = 0
 
 
 class PullPacer:
@@ -434,9 +530,29 @@ class PullPacer:
         self._step_extra_posted = 0
         self._piece_room: float | None = None
         self._prev_gap = 0.0
+        self._prev_gap_full = False
         self._prev_combine = 0.0
         self._prev_combine_low = 0.0
         self._extra_plan_left = 0.0
+        # MODEL: the step's micro-batch tokens (padded) and context, its
+        # dispatches and rows, the ranks (Attention, FFN), MoE layers, the
+        # ratios, the previous step computed with its measured bytes, the own
+        # computation times of the step, and the step time in use.
+        self._model = config.model if self._knobs else ""
+        self._model_on = self._acting and self._model == "on"
+        self._mb_tokens: list[int] | None = None
+        self._step_context: int | None = None
+        self._step_dispatch = 0.0
+        self._step_rows = 0
+        self._prev_dispatch = 0.0
+        self._prev_rows = 0
+        self._ranks = (1, 1)
+        self._layers = 0
+        self._ratios: deque[float] = deque(maxlen=config.step_window)
+        self._gap_ratios: deque[float] = deque(maxlen=config.step_window)
+        self._calc_prev: float | None = None
+        self._step_own: list[float] = []
+        self._step_in_use: float | None = None
         self.decision = KnobDecision()
         # knobs: the request router's UDP port for every decision (None: off).
         self._report_sock: socket.socket | None = None
@@ -557,8 +673,15 @@ class PullPacer:
 
     # -- step structure ----------------------------------------------------
 
-    def on_step_begin(self, tokens: int | None = None) -> None:
-        """A step begins; ``tokens``: what it schedules (None: not known)."""
+    def on_step_begin(
+        self,
+        tokens: int | None = None,
+        mb_tokens: list[int] | None = None,
+        context: int | None = None,
+    ) -> None:
+        """A step begins; ``tokens``: what it schedules (None: not known);
+        ``mb_tokens``: the tokens (padded) of each of its micro-batches;
+        ``context``: the context tokens of its requests (None: not known)."""
         now = self._clock()
         self._step_tokens = tokens
         self._step_posted = 0
@@ -582,6 +705,15 @@ class PullPacer:
                 adjusted = last - self._step_extra_posted / self.rate
                 self._steps_adj.append(max(adjusted, 1e-6))
                 self._steps_combine.append(self._prev_combine)
+                if self._model and self._calc_prev:
+                    self._ratios.append(self._steps_adj[-1] / self._calc_prev)
+                    idle = self._steps_adj[-1] * self.rate - self._prev_combine
+                    if idle > 0 and self._prev_gap_full:
+                        self._gap_ratios.append(self._prev_gap / idle)
+        self._calc_prev = None
+        if self._model:
+            self._mb_tokens = mb_tokens
+            self._step_context = context
         self._step_extra_posted = 0
         self._last_begin = now
         self._last_end = None
@@ -640,6 +772,12 @@ class PullPacer:
                 )
         slack = max(cfg.tpot_s - slack_step, 0.0) * rate
         gap = self._prev_gap
+        model = self._model_values(combine) if self._model else None
+        old_step, old_gap, old_slack = step, gap, slack
+        use_model = self._model_on and model is not None
+        if use_model:
+            step, gap, slack = model["step"], model["gap"], model["slack"]
+        self._step_in_use = step
         # Requests in deadline order, each with all its KV still to come.
         left_bytes: dict[str, int] = {}
         for read in self._reads:
@@ -670,7 +808,32 @@ class PullPacer:
         # last step's overrun of the TPOT SLO, a TPOT burst (the last step, not
         # ``step``: a long step stays among the recent ones and would cut again).
         over = max(self._steps_adj[-1] - cfg.tpot_s, 0.0) if measured else 0.0
-        cut = max(need - gap - spend, 0.0) + over * rate
+        old_spend = old_slack if cfg.use_slack else 0.0
+        cut = max(need - old_gap - old_spend, 0.0) + over * rate
+        old_cut = cut
+        hold = False
+        if model is not None:
+            # The overrun of the computed step time: lowering the format takes
+            # it off only when the partial sums on the link set the layer
+            # time (the bytes of the overrun) or a micro-batch's round does
+            # (as many times the micro-batches); past it K_avail is short of
+            # it as well. Otherwise new requests wait.
+            spend_m = model["slack"] if cfg.use_slack else 0.0
+            overrun = max(model["step"] - cfg.tpot_s, 0.0)
+            avail = model["gap"] + spend_m
+            over_cut = 0.0
+            if model["regime"] == 4:
+                over_cut = overrun * rate
+                avail -= overrun * rate
+            elif model["regime"] == 5:
+                over_cut = model["m"] * overrun * rate
+                avail -= overrun * rate
+            kv_cut = max(need - avail, 0.0)
+            model["over_cut"], model["kv_cut"] = over_cut, kv_cut
+            model["hold"] = overrun > 0 and model["regime"] <= 3
+            if use_model:
+                cut = max(kv_cut, over_cut)
+                hold = model["hold"]
         if cut <= 0:
             case = 1 if need <= gap else 2
         elif cut <= cut_max:
@@ -704,9 +867,14 @@ class PullPacer:
         d.bound = int(cfg.tpot_s * rate - combine)
         d.case, d.ttft_ratio, d.extra, d.cut = case, ratio, int(extra), int(cut)
         d.waiting = len(left_bytes)
-        # Only a rank that receives partial sums (an AFD Attention rank).
+        d.hold = hold
+        if model is not None:
+            self._note_model(model, old_step, old_gap, old_slack, old_cut)
+        # Only a rank that receives partial sums (an AFD Attention rank); an
+        # overrun the format cannot take off holds as case 4.
         if self._report_sock is not None and self._gaps_per_step:
-            message = f"{self._report_head} {d.steps} {case} {sum(left_bytes.values())}"
+            told = 4 if hold else case
+            message = f"{self._report_head} {d.steps} {told} {sum(left_bytes.values())}"
             try:
                 self._report_sock.sendto(message.encode(), self._report_addr)
             except OSError:
@@ -725,6 +893,128 @@ class PullPacer:
                     + [r for r in self._reads if r.request_id in late]
                 )
 
+    def _model_values(self, combine: float) -> dict[str, Any] | None:
+        """MODEL: this step's computed terms and step time, the ratios, and
+        the step time, ``K_gap`` and ``K_slack`` from them (``ready``: enough
+        ratios); None until the micro-batches and the MoE layers are known
+        (``on`` decides as without the model meanwhile)."""
+        inputs = self._model_inputs()
+        if inputs is None:
+            return None
+        cfg = self.cfg
+        rate = self.rate
+        tokens, prev_tokens = self._step_tokens, self._prev_tokens
+        per_token = tokens / prev_tokens if tokens and prev_tokens else 1.0
+        dispatch = self._prev_dispatch * per_token
+        rows = self._prev_rows / self._layers
+        rows_per_token = rows / prev_tokens if prev_tokens else 0.0
+        terms, calc = self._terms(inputs, combine, dispatch, rows_per_token)
+        least = min(_STEP_SAMPLES_MIN, cfg.step_window)
+        ratio = sum(self._ratios) / len(self._ratios) if self._ratios else 1.0
+        ready = len(self._ratios) >= least
+        # Until enough ratios: the step at the TPOT SLO (no K_slack); the
+        # computed step alone would take the idle time for longer than it is.
+        step = calc * ratio if ready else cfg.tpot_s
+        if ready and len(self._gap_ratios) >= least:
+            gap_ratio = sum(self._gap_ratios) / len(self._gap_ratios)
+            gap = max((step * rate - combine) * gap_ratio, 0.0)
+        else:
+            # Until the gap is measured against the computation: the measured.
+            gap_ratio = 0.0
+            gap = self._prev_gap
+        return {
+            "inputs": inputs,
+            "ready": ready,
+            "m": len(inputs[0]),
+            "terms": terms,
+            "calc": calc,
+            "ratio": ratio,
+            "gap_ratio": gap_ratio,
+            "regime": 1 + max(range(5), key=lambda i: terms[i]),
+            "dispatch": dispatch,
+            "rows_per_token": rows_per_token,
+            "step": step,
+            "gap": gap,
+            "slack": max(cfg.tpot_s - step, 0.0) * rate,
+            "over_cut": 0.0,
+            "kv_cut": 0.0,
+            "hold": False,
+        }
+
+    def _note_model(
+        self,
+        model: dict[str, Any],
+        old_step: float,
+        old_gap: float,
+        old_slack: float,
+        old_cut: float,
+    ) -> None:
+        """MODEL: the computed values into the decision, next to the measured
+        candidates."""
+        d = self.decision
+        mb_tokens, _, context = model["inputs"]
+        d.m, d.layers, d.mb_tokens = len(mb_tokens), self._layers, sum(mb_tokens)
+        d.context = -1 if context is None else context
+        d.rows_per_token, d.regime = model["rows_per_token"], model["regime"]
+        d.terms, d.calc = model["terms"], model["calc"]
+        d.ratio, d.gap_ratio, d.ratios = (
+            model["ratio"],
+            model["gap_ratio"],
+            len(self._ratios),
+        )
+        d.dispatch = int(model["dispatch"])
+        d.model_step = model["step"]
+        d.model_gap, d.model_slack = int(model["gap"]), int(model["slack"])
+        d.over_cut, d.kv_cut = int(model["over_cut"]), int(model["kv_cut"])
+        d.old_step, d.old_gap = old_step, int(old_gap)
+        d.old_slack, d.old_cut = int(old_slack), int(old_cut)
+
+    def _terms(
+        self,
+        inputs: tuple,
+        combine: float,
+        dispatch: float,
+        rows_per_token: float,
+    ) -> tuple[tuple[float, ...], float]:
+        """MODEL: the five terms of a layer (s) and the step time computed
+        from them, for a step's ``inputs`` (micro-batch tokens padded, tokens,
+        context) and its bytes (partial sums and dispatches of the step)."""
+        cfg = self.cfg
+        mb_tokens, tokens, context = inputs
+        m = len(mb_tokens)
+        layers = self._layers
+        rate = self.rate
+        # The real tokens of each micro-batch: the padding is at the end.
+        real, start = [], 0
+        for padded in mb_tokens:
+            real.append(min(max(tokens - start, 0), padded) if tokens else padded)
+            start += padded
+        total = sum(real) or 1
+        ctx = (context or 0) / m
+        a0, a1, a2 = cfg.t_attn
+        f0, f1 = cfg.t_ffn
+        attn_ranks, ffn_ranks = self._ranks
+        terms = [0.0, 0.0, 0.0, 0.0, 0.0]
+        for padded, tok in zip(mb_tokens, real):
+            share = tok / total / layers / rate
+            t_attn = a0 + a1 * padded + a2 * ctx
+            t_ffn = f0 + f1 * tok * rows_per_token * attn_ranks / ffn_ranks
+            t_dispatch = dispatch * share
+            t_combine = combine * share
+            terms[0] += t_attn
+            terms[1] += t_ffn
+            terms[2] += t_dispatch
+            terms[3] += t_combine
+            terms[4] = max(terms[4], t_attn + t_dispatch + t_ffn + t_combine)
+        return tuple(terms), layers * max(terms)
+
+    def _model_inputs(self) -> tuple | None:
+        """MODEL: the current step's inputs for ``_terms`` (None: the
+        micro-batches or the MoE layers are not known)."""
+        if not self._mb_tokens or not self._layers:
+            return None
+        return (self._mb_tokens, self._step_tokens, self._step_context)
+
     def _finish_knob_step(self) -> None:
         """knobs: ``K_gap`` and the partial-sum bytes of a step with receives
         (the room of each receive with the measurements at the step's end)."""
@@ -740,9 +1030,34 @@ class PullPacer:
             last = self._step_last_inbound
             gap += max(window - 2 * cfg.margin_s - last / rate, 0.0)
         self._prev_gap = gap * rate
+        # MODEL: a K_gap measured with both parts (a ratio from it).
+        self._prev_gap_full = own is not None and window is not None
         self._prev_combine = self._step_combine
         self._prev_combine_low = self._step_combine_low
         self._prev_tokens = self._step_tokens
+        if self._model:
+            self._finish_model_step()
+
+    def _finish_model_step(self) -> None:
+        """MODEL: the MoE layers, the dispatches and rows of the step that
+        ends, and its step time computed with what it measured (logged with
+        its decision)."""
+        d = self.decision
+        d.end_dispatch, d.end_rows = int(self._step_dispatch), self._step_rows
+        d.end_own = _median(self._step_own)
+        if self._mb_tokens:
+            self._layers = max(round(self._gap_i / len(self._mb_tokens)), 1)
+        self._prev_dispatch, self._prev_rows = self._step_dispatch, self._step_rows
+        inputs = self._model_inputs()
+        if inputs is None:
+            return
+        tokens = self._step_tokens or sum(self._mb_tokens or ())
+        rows_per_token = self._prev_rows / self._layers / tokens if tokens else 0.0
+        _, calc = self._terms(
+            inputs, self._prev_combine, self._prev_dispatch, rows_per_token
+        )
+        self._calc_prev = calc
+        d.end_calc = calc
 
     def on_gap(self, inbound_bytes: int, lowest_bytes: int | None = None) -> None:
         """``inbound_bytes`` just received; ``lowest_bytes``: what they would
@@ -822,9 +1137,21 @@ class PullPacer:
         now = self._clock()
         if self._gap_t is not None:
             self._own.append(now - self._gap_t)
+            if self._model:
+                self._step_own.append(self._own[-1])
         self._wait_t = now
         self._waiting = self.cfg.small_bytes > 0
         self._next_poll = now
+
+    def on_dispatch(
+        self, nbytes: int, rows: int, attention_ranks: int, ffn_ranks: int
+    ) -> None:
+        """MODEL: a dispatch of ``nbytes`` in ``rows`` rows went out, from one
+        of ``attention_ranks`` to ``ffn_ranks``."""
+        if self._model:
+            self._step_dispatch += nbytes
+            self._step_rows += rows
+            self._ranks = (attention_ranks, ffn_ranks)
 
     def on_poll(self) -> None:
         if not self._waiting:
@@ -853,6 +1180,8 @@ class PullPacer:
             self._step_inbound.clear()
             self._step_last_inbound = None
             self._step_combine = self._step_combine_low = 0.0
+            self._step_dispatch, self._step_rows = 0.0, 0
+            self._step_own = []
         if self._gap_i:
             self._gaps_per_step = self._gap_i
         elif self._reads:
@@ -970,7 +1299,8 @@ class PullPacer:
                 due = self._deadline.pop(read.request_id, None)
                 raw = self._deadline_raw.pop(read.request_id, None)
                 if self._acting and raw is not None:
-                    due = raw - self.knob_step_time
+                    in_use = self._step_in_use if self._model_on else None
+                    due = raw - (in_use or self.knob_step_time)
                 if due is not None and self._clock() > due:
                     self.missed += 1
         self.pieces += 1
@@ -981,6 +1311,14 @@ class PullPacer:
         self._late_counted = False
         self._flying_small = False
         return nbytes
+
+
+def _median(samples: list[float]) -> float:
+    """The median (0 without samples)."""
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    return ordered[len(ordered) // 2]
 
 
 def _low(samples: deque[float]) -> float | None:
@@ -994,9 +1332,15 @@ def _low(samples: deque[float]) -> float | None:
 _active: PullPacer | None = None
 
 
+# Whether the active pacer counts the dispatches (MODEL): the communication
+# code reports them only then.
+dispatch_counted = False
+
+
 def set_active(pacer: PullPacer | None) -> None:
-    global _active
+    global _active, dispatch_counted
     _active = pacer
+    dispatch_counted = pacer is not None and bool(pacer._model)
 
 
 def on_inbound_gap(nbytes: int, lowest_nbytes: int | None = None) -> None:
@@ -1004,6 +1348,15 @@ def on_inbound_gap(nbytes: int, lowest_nbytes: int | None = None) -> None:
     (``lowest_nbytes``: their size in the least accurate format, if any)."""
     if _active is not None:
         _active.on_gap(nbytes, lowest_nbytes)
+
+
+def on_outbound_dispatch(
+    nbytes: int, rows: int, attention_ranks: int, ffn_ranks: int
+) -> None:
+    """A dispatch of ``nbytes`` in ``rows`` rows went out to the FFN ranks
+    (called only while ``dispatch_counted``)."""
+    if _active is not None:
+        _active.on_dispatch(nbytes, rows, attention_ranks, ffn_ranks)
 
 
 def decision() -> KnobDecision | None:

@@ -122,6 +122,28 @@ logger = init_logger(__name__)
 #            rate less D (bytes, logged only)
 #   kind 14: a = step time K_slack used (us), b = tokens of the previous step
 #            with receives (-1: not known), c = 1 if D came from the tokens
+# and with ``VLLM_NIXL_KV_PULL_PACE_MODEL`` (the step time from the step's
+# inputs; the terms are those of one MoE layer):
+#   kind 15: a = micro-batches m, b = MoE layers, c = the step's tokens padded
+#   kind 16: a = context tokens (-1: not known), b = rows a token dispatches
+#            * 1e6, c = term that sets the layer time (1 Attention, 2 FFN,
+#            3 dispatch, 4 partial sums, 5 a micro-batch's round)
+#   kind 17: a, b, c = the Attention, FFN and dispatch terms (ns)
+#   kind 18: a, b = the partial-sum and round terms (ns), c = step time
+#            computed (ns)
+#   kind 19: a = mean of measured / computed step time * 1e6, b = mean of
+#            measured / computed K_gap * 1e6 (0: not enough), c = step ratios
+#   kind 20: a = step time from the model (us), b = its K_gap, c = its K_slack
+#   kind 21: a = the overrun's share of the cut, b = the deadlines' share past
+#            K_avail (bytes), c = 1 if new requests wait for an overrun the
+#            format cannot take off
+#   kind 22: a = measured step time candidate (us), b = measured K_gap, c =
+#            K_slack from it
+#   kind 23: a = cut from the measured candidates, b = the step computed with
+#            its measured bytes (ns, at its end), c = its median own
+#            computation (ns)
+#   kind 24: a = dispatch bytes computed, b = dispatch bytes the step sent, c =
+#            rows it sent
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 

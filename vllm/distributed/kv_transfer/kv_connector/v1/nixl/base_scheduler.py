@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Base scheduler-side logic for the NIXL connector."""
 
+import os
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -59,6 +60,9 @@ class NixlBaseConnectorScheduler:
     ):
         self.vllm_config = vllm_config
         self.block_size = vllm_config.cache_config.block_size
+        # [theseus plan22] The paced pull's step-time model counts the
+        # context tokens of every step (VLLM_NIXL_KV_PULL_PACE_MODEL).
+        self._count_context = bool(os.environ.get("VLLM_NIXL_KV_PULL_PACE_MODEL"))
         self.engine_id: EngineId = engine_id
         self.kv_cache_config = kv_cache_config
         self.side_channel_host = envs.VLLM_NIXL_SIDE_CHANNEL_HOST
@@ -423,6 +427,10 @@ class NixlBaseConnectorScheduler:
         meta.reqs_not_processed = self._reqs_not_processed
         # [theseus plan22] For the paced pull: the step's tokens.
         meta.step_tokens = scheduler_output.total_num_scheduled_tokens
+        if self._count_context:
+            meta.step_context = sum(
+                r.num_computed_tokens for r in scheduler_output.scheduled_new_reqs
+            ) + sum(scheduler_output.scheduled_cached_reqs.num_computed_tokens)
 
         # Package heartbeats, throttled by heartbeat_interval.
         if self._heartbeat_by_engine:

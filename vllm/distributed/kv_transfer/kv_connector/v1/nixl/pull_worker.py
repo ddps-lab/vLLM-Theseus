@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
 )
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -102,7 +103,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 "Paced KV pull: policy=%s start=%.2f Gbps fixed=%d B ratio=%.3f/%d "
                 "margin=%.0f us wait_share=%.2f small=%d B late_steps=%d max_steps=%d "
                 "ttft=%.0f ms tpot=%.1f ms on_conflict=%s step_window=%d act=%s "
-                "d_now=%s",
+                "d_now=%s model=%s t_attn=%s us t_ffn=%s us",
                 pace.policy,
                 pace.rate * 8 / 1e9,
                 pace.fixed_bytes,
@@ -119,6 +120,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 pace.step_window,
                 pace.act,
                 pace.d_now,
+                pace.model or "off",
+                ",".join(f"{v * 1e6:g}" for v in pace.t_attn),
+                ",".join(f"{v * 1e6:g}" for v in pace.t_ffn),
             )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
@@ -172,6 +176,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             if pacer.cfg.d_now:
                 log.note(13, d.tokens, d.measured_combine, d.bound)
                 log.note(14, int(d.slack_step * 1e6), d.prev_tokens, int(d.from_tokens))
+            if pacer.cfg.model:
+                t = [int(v * 1e9) for v in d.terms]
+                log.note(15, d.m, d.layers, d.mb_tokens)
+                log.note(16, d.context, int(d.rows_per_token * 1e6), d.regime)
+                log.note(17, t[0], t[1], t[2])
+                log.note(18, t[3], t[4], int(d.calc * 1e9))
+                log.note(19, int(d.ratio * 1e6), int(d.gap_ratio * 1e6), d.ratios)
+                log.note(20, int(d.model_step * 1e6), d.model_gap, d.model_slack)
+                log.note(21, d.over_cut, d.kv_cut, int(d.hold))
+                log.note(22, int(d.old_step * 1e6), d.old_gap, d.old_slack)
+                log.note(23, d.old_cut, int(d.end_calc * 1e9), int(d.end_own * 1e9))
+                log.note(24, d.dispatch, d.end_dispatch, d.end_rows)
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):
         if self._pacer is not None:
@@ -255,7 +271,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._send_heartbeats(metadata)
 
         if self._pacer is not None:
-            self._pacer.on_step_begin(metadata.step_tokens)
+            mb_tokens = None
+            if self._pacer.cfg.model:
+                # The step's micro-batches (padded), as the forward splits it.
+                forward = (
+                    get_forward_context() if is_forward_context_available() else None
+                )
+                if forward is not None and forward.ubatch_slices:
+                    mb_tokens = [u.num_tokens for u in forward.ubatch_slices]
+                elif forward is not None and forward.batch_descriptor is not None:
+                    mb_tokens = [forward.batch_descriptor.num_tokens]
+                elif metadata.step_tokens:
+                    mb_tokens = [metadata.step_tokens]
+            self._pacer.on_step_begin(
+                metadata.step_tokens, mb_tokens, metadata.step_context
+            )
 
     def _is_turn2_read_expired(self, meta: ReqMeta) -> bool:
         """Whether D's cached blocks for this turn-2 readback have (nearly) expired."""

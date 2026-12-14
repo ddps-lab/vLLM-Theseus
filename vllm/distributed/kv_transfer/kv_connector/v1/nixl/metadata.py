@@ -199,6 +199,8 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # not known). The paced pull's ``knobs`` policy sizes the step's
         # partial sums from it (``VLLM_NIXL_KV_PULL_PACE_D_NOW``).
         self.step_tokens: int | None = None
+        # The context tokens of the step's requests (None: not counted).
+        self.step_context: int | None = None
 
     def _add_new_req(
         self,
