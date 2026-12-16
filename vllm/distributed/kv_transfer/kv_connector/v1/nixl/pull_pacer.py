@@ -1734,20 +1734,30 @@ class PullPacer:
 
     def _post(self, budget: float, capped: bool = True) -> int:
         """Post up to ``budget`` bytes of the first read; returns the bytes.
-        two_slo (acting, ``capped``): no more than the step's ``K`` left."""
+        two_slo (acting): what the read leaves of ``budget`` goes to the reads
+        after it, and (``capped``) no more than the step's ``K`` left."""
         room, self._piece_room = self._piece_room, None
         if self._two_acting and capped:
             budget = min(budget, self._k_left)
         if not self._reads or budget <= 0:
             return 0
-        read = self._reads[0]
-        handle, nbytes = read.post(int(min(budget, 2**62)))
-        if nbytes <= 0:
-            return 0
-        if handle is not None:
-            self._flying.append(handle)
-        # A failed post drops its request (``drop``) under our feet.
-        if read.remaining_bytes <= 0 and self._reads and self._reads[0] is read:
+        posted = 0
+        while self._reads and budget > posted:
+            read = self._reads[0]
+            handle, nbytes = read.post(int(min(budget - posted, 2**62)))
+            if nbytes <= 0:
+                break
+            if handle is not None:
+                self._flying.append(handle)
+            self.pieces += 1
+            self.posted_bytes += nbytes
+            self._step_posted += nbytes
+            posted += nbytes
+            # A failed post drops its request (``drop``) under our feet.
+            if not (
+                read.remaining_bytes <= 0 and self._reads and self._reads[0] is read
+            ):
+                break
             self._reads.popleft()
             if not self.pending(read.request_id):
                 self._age.pop(read.request_id, None)
@@ -1761,17 +1771,18 @@ class PullPacer:
                     due = raw - (in_use or self.knob_step_time)
                 if due is not None and self._clock() > due:
                     self.missed += 1
-        self.pieces += 1
-        self.posted_bytes += nbytes
-        self._step_posted += nbytes
+            if not self._two_acting:
+                break
+        if not posted:
+            return 0
         if self._two_acting:
-            self._k_left -= nbytes
+            self._k_left -= posted
         if room is not None:
-            self._step_extra_posted += max(nbytes - int(room), 0)
+            self._step_extra_posted += max(posted - int(room), 0)
             self._step_room += room
         self._late_counted = False
         self._flying_small = False
-        return nbytes
+        return posted
 
 
 def _median(samples: list[float]) -> float:
