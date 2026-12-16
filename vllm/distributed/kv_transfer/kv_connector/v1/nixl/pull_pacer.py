@@ -101,7 +101,7 @@ the pieces are those of ``slo`` and the format rule does not see them. With
 ``VLLM_NIXL_KV_PULL_PACE_REPORT`` every decision of a rank that has received
 partial sums also goes to the request router as one UDP datagram
 (``<REPORT_ID> <pid> <step> <case> <bytes of KV waiting>``), which keeps new
-requests from a node from its case 4 to its next case 1 or 2.
+requests from a node while its last case is 4.
 
 With ``VLLM_NIXL_KV_PULL_PACE_D_NOW=1`` the partial sums of the step are
 sized from its tokens (``on_step_begin(tokens)``, the scheduler's count): the
@@ -267,8 +267,10 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_LATE_STEPS`` (2): steps after which a request
       takes its even share regardless of the room.
     * ``VLLM_NIXL_KV_PULL_PACE_MAX_STEPS`` (8): steps a request may wait.
-    * ``VLLM_NIXL_KV_PULL_PACE_REPORT`` (``knobs``): ``<host>:<port>`` of the
-      request router's UDP port that gets every decision, and
+    * ``VLLM_NIXL_KV_PULL_PACE_REPORT`` (``knobs``, ``two_slo``):
+      ``<host>:<port>`` of the request router's UDP port that gets every
+      decision (``two_slo``: its rule in the place of the case, with
+      ``ACT=1``), and
       ``VLLM_NIXL_KV_PULL_PACE_REPORT_ID``: the name it knows this node by.
     """
 
@@ -357,10 +359,15 @@ class PacerConfig:
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
-            if policy != "knobs" or not host or not port.isdigit() or not report_id:
+            if (
+                policy not in ("knobs", "two_slo")
+                or not host
+                or not port.isdigit()
+                or not report_id
+            ):
                 raise ValueError(
                     "VLLM_NIXL_KV_PULL_PACE_REPORT=<host>:<port> needs the knobs "
-                    "policy and VLLM_NIXL_KV_PULL_PACE_REPORT_ID"
+                    "or two_slo policy and VLLM_NIXL_KV_PULL_PACE_REPORT_ID"
                 )
             self.report = (host, int(port))
         self.report_id = report_id
@@ -1381,6 +1388,14 @@ class PullPacer:
         d.coef_attn, d.coef_ffn = self.coef_attn, self.coef_ffn
         d.late = len(late)
         self._two_step = t_plan if rule else tpot
+        # Only a rank that receives partial sums (an AFD Attention rank) and
+        # acts: the request router holds new requests while it reports rule 4.
+        if self._report_sock is not None and self._two_acting and self._gaps_per_step:
+            message = f"{self._report_head} {d.steps} {rule} {waiting}"
+            try:
+                self._report_sock.sendto(message.encode(), self._report_addr)
+            except OSError:
+                self.reports_failed += 1
         if self._two_acting:
             self._need = need
             self._extra_left = self._extra_at_begin = extra

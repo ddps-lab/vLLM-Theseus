@@ -107,11 +107,11 @@ app = FastAPI(lifespan=lifespan)
 
 class _KvPaceReports(asyncio.DatagramProtocol):
     """[theseus plan22] One decision of a decode node's paced KV pull per
-    datagram: ``<node> <pid> <step> <case> <bytes of KV waiting>``.
+    datagram: ``<node> <pid> <step> <rule> <bytes of KV waiting>``.
 
-    A process blocks its node from case 4 on until it reports case 1 or 2
-    (case 3 keeps what it was), so that a node does not take new requests
-    while its combine format is still being lowered."""
+    A process blocks its node while its last report is rule 4 (the KV due
+    does not fit in the TPOT SLO even in the least accurate format), so that
+    a node does not take new requests then."""
 
     def __init__(self, state) -> None:
         self.state = state
@@ -126,11 +126,7 @@ class _KvPaceReports(asyncio.DatagramProtocol):
             return
         reports = state.kv_reports.setdefault(node, {})
         before = reports.get(pid)
-        blocked = before is not None and before[4]
-        if case_n == 4:
-            blocked = True
-        elif case_n in (1, 2):
-            blocked = False
+        blocked = case_n == 4
         first = before[5] if before is not None else step_n
         reports[pid] = (
             case_n,
@@ -145,8 +141,7 @@ class _KvPaceReports(asyncio.DatagramProtocol):
 
 def kv_pace_blocked(reports: dict, now: float, stale_s: float) -> bool:
     """[theseus plan22] Whether a node takes no new requests: one of its
-    processes is blocked (case 4, and no case 1 or 2 since) and reported
-    within ``stale_s``."""
+    processes last reported rule 4, within ``stale_s``."""
     return any(entry[4] and now - entry[3] <= stale_s for entry in reports.values())
 
 
@@ -208,8 +203,8 @@ def parse_args():
         "--decoder-ports", "--decoder-port", type=int, nargs="+", default=[8200]
     )
     # [theseus plan22] The decode nodes' paced KV pull decisions
-    # (VLLM_NIXL_KV_PULL_PACE_REPORT): no new requests to a node from case 4
-    # until case 1 or 2.
+    # (VLLM_NIXL_KV_PULL_PACE_REPORT): no new requests to a node while it
+    # reports rule 4.
     parser.add_argument("--kv-pace-report-port", type=int, default=None)
     parser.add_argument("--kv-pace-report-stale-ms", type=float, default=200.0)
 
