@@ -196,10 +196,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # against pending D registrations on the P worker.
         self.push_finished_blocks: dict[ReqId, BlockIds] = {}
         # [theseus plan22] Tokens this step schedules on this engine (None:
-        # not known). The paced pull's ``knobs`` policy sizes the step's
-        # partial sums from it (``VLLM_NIXL_KV_PULL_PACE_D_NOW``).
+        # not known) and the context tokens of its requests (None: not
+        # counted); the paced pull's ``two_slo`` policy computes the step's
+        # time and partial sums from them.
         self.step_tokens: int | None = None
-        # The context tokens of the step's requests (None: not counted).
         self.step_context: int | None = None
 
     def _add_new_req(

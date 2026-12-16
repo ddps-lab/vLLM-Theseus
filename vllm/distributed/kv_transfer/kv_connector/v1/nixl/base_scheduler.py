@@ -60,9 +60,10 @@ class NixlBaseConnectorScheduler:
     ):
         self.vllm_config = vllm_config
         self.block_size = vllm_config.cache_config.block_size
-        # [theseus plan22] The paced pull's step-time model counts the
-        # context tokens of every step (VLLM_NIXL_KV_PULL_PACE_MODEL).
-        self._count_context = bool(os.environ.get("VLLM_NIXL_KV_PULL_PACE_MODEL"))
+        # [theseus plan22] The paced pull's two_slo policy counts the context
+        # tokens of every step (its Attention time).
+        pace = os.environ.get("VLLM_NIXL_KV_PULL_PACE", "")
+        self._count_context = pace.split(":")[0] == "two_slo"
         self.engine_id: EngineId = engine_id
         self.kv_cache_config = kv_cache_config
         self.side_channel_host = envs.VLLM_NIXL_SIDE_CHANNEL_HOST

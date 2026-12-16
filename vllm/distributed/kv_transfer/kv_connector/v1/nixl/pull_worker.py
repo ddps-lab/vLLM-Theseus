@@ -156,8 +156,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             logger.info(
                 "Paced KV pull: policy=%s start=%.2f Gbps fixed=%d B ratio=%.3f/%d "
                 "margin=%.0f us wait_share=%.2f small=%d B late_steps=%d max_steps=%d "
-                "ttft=%.0f ms tpot=%.1f ms on_conflict=%s step_window=%d act=%s "
-                "d_now=%s model=%s t_attn=%s us t_ffn=%s us",
+                "ttft=%.0f ms tpot=%.1f ms on_conflict=%s act=%s",
                 pace.policy,
                 pace.rate * 8 / 1e9,
                 pace.fixed_bytes,
@@ -171,12 +170,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 pace.ttft_s * 1e3,
                 pace.tpot_s * 1e3,
                 pace.on_conflict,
-                pace.step_window,
                 pace.act,
-                pace.d_now,
-                pace.model or "off",
-                ",".join(f"{v * 1e6:g}" for v in pace.t_attn),
-                ",".join(f"{v * 1e6:g}" for v in pace.t_ffn),
             )
             if pace.policy == "two_slo":
                 self._pacer.set_model_bytes(*_model_bytes(vllm_config, kv_cache_config))
@@ -237,32 +231,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             d = pacer.decision2
             log.note(40, d.end_combine, d.end_kv, int(d.end_length * 1e6))
             log.note(41, d.end_room, d.end_extra, d.late)
-        if (
-            pacer.cfg.policy == "knobs"
-            and pacer.step_had_receives
-            and (log := kv_readlog()) is not None
-        ):
-            d = pacer.decision
-            log.note(8, int(d.step_time * 1e6), int(d.last_step * 1e6), d.last_extra)
-            log.note(9, d.need, d.gap, d.slack)
-            log.note(10, d.combine, d.cut_max, d.case)
-            log.note(11, int(d.ttft_ratio * 1e6), d.cut, d.waiting)
-            log.note(12, d.position, d.want, int(d.idle * 1e6))
-            if pacer.cfg.d_now:
-                log.note(13, d.tokens, d.measured_combine, d.bound)
-                log.note(14, int(d.slack_step * 1e6), d.prev_tokens, int(d.from_tokens))
-            if pacer.cfg.model:
-                t = [int(v * 1e9) for v in d.terms]
-                log.note(15, d.m, d.layers, d.mb_tokens)
-                log.note(16, d.context, int(d.rows_per_token * 1e6), d.regime)
-                log.note(17, t[0], t[1], t[2])
-                log.note(18, t[3], t[4], int(d.calc * 1e9))
-                log.note(19, int(d.ratio * 1e6), int(d.gap_ratio * 1e6), d.ratios)
-                log.note(20, int(d.model_step * 1e6), d.model_gap, d.model_slack)
-                log.note(21, d.over_cut, d.kv_cut, int(d.hold))
-                log.note(22, int(d.old_step * 1e6), d.old_gap, d.old_slack)
-                log.note(23, d.old_cut, int(d.end_calc * 1e9), int(d.end_own * 1e9))
-                log.note(24, d.dispatch, d.end_dispatch, d.end_rows)
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):
         if self._pacer is not None:
@@ -347,7 +315,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         if self._pacer is not None:
             mb_tokens = None
-            if self._pacer.cfg.model or self._pacer.cfg.policy == "two_slo":
+            if self._pacer.cfg.policy == "two_slo":
                 # The step's micro-batches (padded), as the forward splits it.
                 forward = (
                     get_forward_context() if is_forward_context_available() else None

@@ -69,77 +69,6 @@ to its deadline takes the TPOT slack. Nothing is fixed in advance: the step
 time, the idle time and the rate are the measured ones. ``late_steps`` and
 ``max_steps`` do not apply.
 
-[theseus plan22] ``knobs``: the pieces of ``slo``, with what a step takes
-decided at its start from four byte amounts of the previous step, all measured
-on this rank (see ``_decide``):
-
-* ``K_gap``: the room of every receive of the step (taken even without KV
-  waiting), what the step can take without getting longer.
-* ``K_need``: what the TTFT deadlines need, as in ``slo``, without the
-  requests that cannot make their deadline any more (they take room only).
-* ``K_slack``: (``TPOT_MS`` - step time) at the arrival rate, the step time
-  being the largest of the last ``STEP_WINDOW`` steps less what this rank took
-  beyond the room in each.
-* ``D_cut``: by how much the partial sums of the step would shrink in the
-  least accurate format (the communication code reports both sizes).
-
-The bytes the partial sums have to shrink by (``decision().cut``, read by the
-format rule) are what the deadlines lack past the TPOT slack plus the last
-step's overrun of ``TPOT_MS`` at the arrival rate (a TPOT burst). The first
-case that holds: (1) no cut and ``K_need <= K_gap``, (2) no cut, (3) a cut of
-at most ``D_cut``, (4) beyond. Beyond the room a step takes, in even shares
-over its receives: (1) nothing, (2) ``K_need - K_gap``, (3) and (4)
-``K_slack``, the format rule making the rest of the room. Requests that
-cannot make their deadline go after the others. For comparison:
-``PREPULL=1`` takes ``K_slack * (1 - r)`` in (1) and at least that in (2)
-(``r``: the smallest TTFT slack of the requests that can still make their
-deadline, over ``TTFT_MS``, within 0..1); ``SLACK=0`` leaves the TPOT slack
-to the format (no case 2); ``ON_CONFLICT=ttft`` takes what the deadlines
-need beyond the least accurate format in (4). With
-``VLLM_NIXL_KV_PULL_PACE_ACT=0`` the values are only computed and logged:
-the pieces are those of ``slo`` and the format rule does not see them. With
-``VLLM_NIXL_KV_PULL_PACE_REPORT`` every decision of a rank that has received
-partial sums also goes to the request router as one UDP datagram
-(``<REPORT_ID> <pid> <step> <case> <bytes of KV waiting>``), which keeps new
-requests from a node while its last case is 4.
-
-With ``VLLM_NIXL_KV_PULL_PACE_D_NOW=1`` the partial sums of the step are
-sized from its tokens (``on_step_begin(tokens)``, the scheduler's count): the
-previous step's bytes per token, in the format it used and in the least
-accurate one, times this step's tokens give ``D`` and ``D_cut``, and the step
-time for ``K_slack`` is the largest of the recent step times each moved by
-(``D`` - its own partial sums) at the arrival rate. ``K_gap``, the step time
-for ``K_need`` and the last step's overrun stay the measured ones: the idle
-time of the link does not change with the partial sums. ``TPOT_MS`` at the
-arrival rate less ``D`` is logged next to them (not used).
-
-With ``VLLM_NIXL_KV_PULL_PACE_MODEL`` the step time is also computed from
-the step's own inputs: the layer time is the largest of five terms, the
-Attention computation of the step's micro-batches, their FFN computation,
-their dispatches and their partial sums on the link, and one micro-batch's
-round of the four. A micro-batch's Attention takes ``T_ATTN_US`` (fixed, per
-token, per token of context) and its FFN computation ``T_FFN_US`` (fixed, per
-token an FFN rank gets: the tokens of every Attention rank times the FFN
-ranks a token visits, over the FFN ranks), both GPU and CPU time. The micro-
-batches and their tokens are the step's (the forward context), the context
-the scheduler's (split evenly), the bytes those of the previous step per token
-times this step's tokens (the communication code reports the dispatches, the
-rows and the ranks), at the arrival rate. The computed step time, times the
-mean of (measured step time / computed) over the last ``STEP_WINDOW`` steps
-(the step time less what this rank took beyond the room, against the
-computation with that step's measured bytes), is the step time; ``K_gap`` is
-that at the arrival rate less ``D``, times the mean of (measured ``K_gap`` /
-measured step time at the arrival rate less its partial sums). With ``on``
-(needs ``D_NOW=1``) these are what the decision uses: ``K_need``'s steps,
-``K_slack``, ``K_gap`` and the overrun (before four ratios: the step at
-``TPOT_MS``, no ``K_slack``, the measured ``K_gap``). The overrun's share of
-the cut follows the term that sets the layer time: the partial sums on the
-link take the overrun at the arrival rate, the round of a micro-batch that
-times the micro-batches (both leave ``K_avail`` short of the overrun too); a
-computation or the dispatches none, lowering the format does not shorten the
-step there, and new requests are kept away as in case 4 (the report says case
-4). With ``log`` they are only computed and logged next to the measured ones.
-
 [theseus plan22] ``two_slo``: the pieces of ``slo``, with the KV ``K`` a step
 takes and the position of the format rule ``two_slo`` decided at the step's
 start from the step's own inputs (``_decide_two``). With ``B`` the inbound
@@ -181,9 +110,13 @@ previous step's per position, times this step's tokens over its tokens),
 
 ``STRETCH=0`` puts ``T_rest`` in the place of ``T_P``; ``LATE=back`` takes the
 requests that cannot make their deadline any more out of ``K_need`` and puts
-them last; ``B_FIXED=1`` keeps ``B`` at ``GBPS``. With ``ACT=0`` the values
-are only computed and logged: the pieces are those of ``slo`` and the format
-rule keeps its position.
+them last; ``B_FIXED=1`` keeps ``B`` at ``GBPS``. With
+``VLLM_NIXL_KV_PULL_PACE_ACT=0`` the values are only computed and logged: the
+pieces are those of ``slo`` and the format rule keeps its position. With
+``VLLM_NIXL_KV_PULL_PACE_REPORT`` every decision of a rank that has received
+partial sums also goes to the request router as one UDP datagram
+(``<REPORT_ID> <pid> <step> <rule> <bytes of KV waiting>``), which keeps new
+requests from a node while its last rule is 4.
 
 A step whose end is more than ``TPOT_MS`` before the next step's start was
 followed by an idle engine: its time is its own length plus the low value of
@@ -196,6 +129,7 @@ the computation time or posts while waiting.
 """
 
 import dataclasses
+import operator
 import os
 import socket
 import time
@@ -232,36 +166,21 @@ def _env_floats(name: str) -> tuple[float, ...]:
 class PacerConfig:
     """``VLLM_NIXL_KV_PULL_PACE`` and its companions.
 
-    * ``VLLM_NIXL_KV_PULL_PACE``: unset (off), ``gap``, ``slo``, ``knobs``,
-      ``two_slo``, ``fixed:<bytes>`` or ``ratio:<fraction>[:<every>]``.
+    * ``VLLM_NIXL_KV_PULL_PACE``: unset (off), ``gap``, ``slo``, ``two_slo``,
+      ``fixed:<bytes>`` or ``ratio:<fraction>[:<every>]``.
     * ``VLLM_NIXL_KV_PULL_PACE_TTFT_MS``, ``VLLM_NIXL_KV_PULL_PACE_TPOT_MS``
-      (``slo``, ``knobs``, ``two_slo``, required): the SLOs.
+      (``slo``, ``two_slo``, required): the SLOs.
     * ``two_slo``: ``..._T_ATTN_US`` (``a_0,a_tok,a_ctx``) and ``..._T_FFN_US``
       (``f_0,f_exp,f_tok``), the coefficients to start from, microseconds;
       without them ``..._MEM_GBS``, the GPU memory rate the bytes read are
       divided by. ``..._FIT`` (1), ``..._FIT_WINDOW`` (256),
       ``..._RATIO_WINDOW`` (8), ``..._STRETCH`` (1), ``..._LATE`` (unset or
       ``back``), ``..._B_FIXED`` (0): see the module docstring.
-    * ``VLLM_NIXL_KV_PULL_PACE_STEP_WINDOW`` (8, ``knobs``): steps whose
-      largest time is the step time.
-    * ``VLLM_NIXL_KV_PULL_PACE_ACT`` (1, ``knobs``): 0 computes and logs the
+    * ``VLLM_NIXL_KV_PULL_PACE_ACT`` (1, ``two_slo``): 0 computes and logs the
       decisions but posts as ``slo`` and leaves the format as it is.
-    * ``VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT`` (``ttft``; ``knobs`` acting:
-      ``tpot``): which SLO wins when a deadline needs more than the TPOT
-      slack carries (``ttft`` or ``tpot``); ``knobs`` asks it in case 4 only.
-    * ``VLLM_NIXL_KV_PULL_PACE_PREPULL`` (0, ``knobs``): 1 takes
-      ``K_slack * (1 - r)`` ahead of the deadlines in cases 1 and 2.
-    * ``VLLM_NIXL_KV_PULL_PACE_SLACK`` (1, ``knobs``): 0 spends no TPOT slack
-      on KV (the logged ``K_slack`` and the format rule keep the measured one).
-    * ``VLLM_NIXL_KV_PULL_PACE_D_NOW`` (0, ``knobs``): 1 sizes the step's
-      partial sums from its tokens (``D``, ``D_cut`` and the step time of
-      ``K_slack``) instead of the previous step's.
-    * ``VLLM_NIXL_KV_PULL_PACE_MODEL`` (unset, ``knobs``): ``log`` computes
-      the step time from the step's inputs and logs it, ``on`` (with
-      ``D_NOW=1``) decides with it; ``VLLM_NIXL_KV_PULL_PACE_T_ATTN_US``
-      (``<fixed>,<per token>,<per context token>``) and
-      ``VLLM_NIXL_KV_PULL_PACE_T_FFN_US`` (``<fixed>,<per token>``): a
-      micro-batch's computation, microseconds.
+    * ``VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT`` (``ttft``, ``slo``): which SLO
+      wins when a deadline needs more than the TPOT slack carries (``ttft`` or
+      ``tpot``).
     * ``VLLM_NIXL_KV_PULL_PACE_GBPS`` (1.0): inbound rate assumed until pieces
       have been measured.
     * ``VLLM_NIXL_KV_PULL_PACE_MARGIN_US`` (200): left free at the end of the
@@ -274,11 +193,10 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_LATE_STEPS`` (2): steps after which a request
       takes its even share regardless of the room.
     * ``VLLM_NIXL_KV_PULL_PACE_MAX_STEPS`` (8): steps a request may wait.
-    * ``VLLM_NIXL_KV_PULL_PACE_REPORT`` (``knobs``, ``two_slo``):
+    * ``VLLM_NIXL_KV_PULL_PACE_REPORT`` (``two_slo`` with ``ACT=1``):
       ``<host>:<port>`` of the request router's UDP port that gets every
-      decision (``two_slo``: its rule in the place of the case, with
-      ``ACT=1``), and
-      ``VLLM_NIXL_KV_PULL_PACE_REPORT_ID``: the name it knows this node by.
+      decision, and ``VLLM_NIXL_KV_PULL_PACE_REPORT_ID``: the name it knows
+      this node by.
     """
 
     def __init__(
@@ -295,17 +213,12 @@ class PacerConfig:
         max_steps: int = 8,
         ttft_s: float = 0.0,
         tpot_s: float = 0.0,
-        on_conflict: str = "",
-        step_window: int = 8,
+        on_conflict: str = "ttft",
         act: bool = True,
         report: str = "",
         report_id: str = "",
-        prepull: bool = False,
-        use_slack: bool = True,
-        d_now: bool = False,
-        model: str = "",
-        t_attn: tuple[float, ...] = (0.0, 0.0, 0.0),
-        t_ffn: tuple[float, ...] = (0.0, 0.0),
+        t_attn: tuple[float, ...] = (),
+        t_ffn: tuple[float, ...] = (),
         mem_gbs: float = 0.0,
         fit: bool = True,
         fit_window: int = 256,
@@ -314,19 +227,13 @@ class PacerConfig:
         late: str = "",
         b_fixed: bool = False,
     ) -> None:
-        if policy not in ("gap", "slo", "knobs", "two_slo", "fixed", "ratio"):
+        if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
-        if policy in ("slo", "knobs", "two_slo") and (ttft_s <= 0 or tpot_s <= 0):
+        if policy in ("slo", "two_slo") and (ttft_s <= 0 or tpot_s <= 0):
             raise ValueError(
                 f"VLLM_NIXL_KV_PULL_PACE={policy} needs "
                 "VLLM_NIXL_KV_PULL_PACE_TTFT_MS and VLLM_NIXL_KV_PULL_PACE_TPOT_MS > 0"
             )
-        if step_window < 1:
-            raise ValueError("VLLM_NIXL_KV_PULL_PACE_STEP_WINDOW must be >= 1")
-        if not on_conflict:
-            # knobs: the TPOT SLO is a line (the deadlines past the least
-            # accurate format hold new requests instead); ACT=0 posts as slo.
-            on_conflict = "tpot" if policy == "knobs" and act else "ttft"
         if on_conflict not in ("ttft", "tpot"):
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_ON_CONFLICT must be ttft or tpot")
         if policy == "fixed" and fixed_bytes <= 0:
@@ -335,18 +242,6 @@ class PacerConfig:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE=ratio:<fraction> needs 0 < f <= 1")
         if link_gbps <= 0:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_GBPS must be positive")
-        if model not in ("", "log", "on"):
-            raise ValueError("VLLM_NIXL_KV_PULL_PACE_MODEL must be log or on")
-        if model and policy != "knobs":
-            raise ValueError("VLLM_NIXL_KV_PULL_PACE_MODEL needs the knobs policy")
-        if model == "on" and not d_now:
-            raise ValueError("VLLM_NIXL_KV_PULL_PACE_MODEL=on needs D_NOW=1")
-        if model and (len(t_attn) != 3 or len(t_ffn) != 2 or not any(t_attn)):
-            raise ValueError(
-                "VLLM_NIXL_KV_PULL_PACE_MODEL needs VLLM_NIXL_KV_PULL_PACE_T_ATTN_US="
-                "<fixed>,<per token>,<per context token> and "
-                "VLLM_NIXL_KV_PULL_PACE_T_FFN_US=<fixed>,<per token>"
-            )
         if policy == "two_slo":
             for name, values in (("T_ATTN_US", t_attn), ("T_FFN_US", t_ffn)):
                 if values and len(values) != 3:
@@ -366,15 +261,10 @@ class PacerConfig:
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
-            if (
-                policy not in ("knobs", "two_slo")
-                or not host
-                or not port.isdigit()
-                or not report_id
-            ):
+            if policy != "two_slo" or not host or not port.isdigit() or not report_id:
                 raise ValueError(
-                    "VLLM_NIXL_KV_PULL_PACE_REPORT=<host>:<port> needs the knobs "
-                    "or two_slo policy and VLLM_NIXL_KV_PULL_PACE_REPORT_ID"
+                    "VLLM_NIXL_KV_PULL_PACE_REPORT=<host>:<port> needs the two_slo "
+                    "policy and VLLM_NIXL_KV_PULL_PACE_REPORT_ID"
                 )
             self.report = (host, int(port))
         self.report_id = report_id
@@ -391,12 +281,7 @@ class PacerConfig:
         self.ttft_s = ttft_s
         self.tpot_s = tpot_s
         self.on_conflict = on_conflict
-        self.step_window = step_window
         self.act = act
-        self.prepull = prepull
-        self.use_slack = use_slack
-        self.d_now = d_now
-        self.model = model
         self.t_attn = tuple(v * 1e-6 for v in t_attn)
         self.t_ffn = tuple(v * 1e-6 for v in t_ffn)
         self.mem_rate = mem_gbs * 1e9
@@ -410,14 +295,13 @@ class PacerConfig:
     @property
     def paced_in_gaps(self) -> bool:
         """Whether pieces follow the receives and the waits (``gap``, ``slo``,
-        ``knobs``, ``two_slo``)."""
-        return self.policy in ("gap", "slo", "knobs", "two_slo")
+        ``two_slo``)."""
+        return self.policy in ("gap", "slo", "two_slo")
 
     @property
     def by_deadline(self) -> bool:
-        """Whether the TTFT deadlines set the amount (``slo``, ``knobs``,
-        ``two_slo``)."""
-        return self.policy in ("slo", "knobs", "two_slo")
+        """Whether the TTFT deadlines set the amount (``slo``, ``two_slo``)."""
+        return self.policy in ("slo", "two_slo")
 
     @classmethod
     def from_env(cls) -> "PacerConfig | None":
@@ -439,15 +323,10 @@ class PacerConfig:
             max_steps=int(_env_float(prefix + "MAX_STEPS", 8)),
             ttft_s=_env_float(prefix + "TTFT_MS", 0) * 1e-3,
             tpot_s=_env_float(prefix + "TPOT_MS", 0) * 1e-3,
-            on_conflict=os.environ.get(prefix + "ON_CONFLICT", ""),
-            step_window=int(_env_float(prefix + "STEP_WINDOW", 8)),
+            on_conflict=os.environ.get(prefix + "ON_CONFLICT", "ttft"),
             act=os.environ.get(prefix + "ACT", "1") != "0",
             report=os.environ.get(prefix + "REPORT", ""),
             report_id=os.environ.get(prefix + "REPORT_ID", ""),
-            prepull=os.environ.get(prefix + "PREPULL", "0") != "0",
-            use_slack=os.environ.get(prefix + "SLACK", "1") != "0",
-            d_now=os.environ.get(prefix + "D_NOW", "0") != "0",
-            model=os.environ.get(prefix + "MODEL", ""),
             t_attn=_env_floats(prefix + "T_ATTN_US"),
             t_ffn=_env_floats(prefix + "T_FFN_US"),
             mem_gbs=_env_float(prefix + "MEM_GBS", 0),
@@ -468,78 +347,6 @@ _STEP_SAMPLES_MIN = 4
 _POLL_EVERY_S = 50e-6
 
 
-@dataclasses.dataclass
-class KnobDecision:
-    """``knobs``: what a step decided at its start. Bytes unless noted; the
-    measured amounts are those of the previous step with receives."""
-
-    steps: int = 0
-    step_time: float = 0.0  # s, in use
-    last_step: float = 0.0  # s, measured (an idle engine after it left out)
-    idle: float = 0.0  # s, idle engine left out of last_step
-    last_extra: int = 0  # taken beyond the room in the previous step
-    need: int = 0  # K_need
-    gap: int = 0  # K_gap
-    slack: int = 0  # K_slack
-    combine: int = 0  # D
-    cut_max: int = 0  # D_cut
-    case: int = 0  # 1..4, 0 before the first decision
-    ttft_ratio: float = 1.0  # r
-    extra: int = 0  # taken beyond the room, planned
-    cut: int = 0  # by how much the partial sums should shrink
-    waiting: int = 0  # requests waiting
-    # Written by the format rule (kv_slo) at the step's first dispatch: the
-    # position in use and the one it wants (-1: no such rule).
-    position: int = -1
-    want: int = -1
-    # D_NOW: the step's tokens (-1: not known), those of the previous step
-    # with receives, its partial sums as measured, whether D came from the
-    # tokens, and the step time K_slack used (s).
-    tokens: int = -1
-    prev_tokens: int = -1
-    measured_combine: int = 0
-    from_tokens: bool = False
-    slack_step: float = 0.0
-    # TPOT_MS at the arrival rate less D (logged only).
-    bound: int = 0
-    # MODEL: the step's micro-batches, MoE layers, tokens (padded) and context
-    # (-1: not known), rows a token sends, the term that sets the layer time
-    # (1..5, 0: not computed), the five terms of a layer (s), the computed
-    # step time (s), the two ratios and how many step ratios are in, the
-    # dispatch bytes; the step time, K_gap and K_slack from them; the overrun's
-    # share of the cut, the deadlines' (past K_avail), whether new requests
-    # wait for an overrun the format cannot take off; the measured candidates
-    # (step time, K_gap, K_slack, cut). At the step's end: the step computed
-    # with its measured bytes (s), its median own computation (s), its
-    # dispatch bytes and rows.
-    m: int = 0
-    layers: int = 0
-    mb_tokens: int = 0
-    context: int = -1
-    rows_per_token: float = 0.0
-    regime: int = 0
-    terms: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0)
-    calc: float = 0.0
-    ratio: float = 0.0
-    gap_ratio: float = 0.0
-    ratios: int = 0
-    dispatch: int = 0
-    model_step: float = 0.0
-    model_gap: int = 0
-    model_slack: int = 0
-    over_cut: int = 0
-    kv_cut: int = 0
-    hold: bool = False
-    old_step: float = 0.0
-    old_gap: int = 0
-    old_slack: int = 0
-    old_cut: int = 0
-    end_calc: float = 0.0
-    end_own: float = 0.0
-    end_dispatch: int = 0
-    end_rows: int = 0
-
-
 # two_slo: a coefficient fit needs this many new samples; an input varies, or
 # has changed, when it is off its mean by more than this share; two inputs
 # move together when their correlation is above this.
@@ -557,54 +364,51 @@ class _Fit:
     batch does not change (the inputs of the samples since the last fit
     average within ``_FIT_SPREAD`` of those of the fit before), the slopes
     stay and ``c_0`` is fitted to the new samples. Otherwise least squares
-    over the last ``window`` samples, where a slope whose input does not vary
-    in them, or that moves with the other input (``x_2`` then), keeps its
-    value. Slopes are at least 0."""
+    over the last ``window`` samples or more (whole fits' samples), where a
+    slope whose input does not vary in them, or that moves with the other
+    input (``x_2`` then), keeps its value. Slopes are at least 0."""
 
     def __init__(self, window: int) -> None:
-        self._samples: deque[tuple[float, float, float]] = deque()
         self._window = window
-        # n and the sums of x_1, x_2, y, x_1 x_1, x_2 x_2, x_1 x_2, x_1 y, x_2 y.
+        # The samples (x_1, x_2, y) since the last fit.
+        self.samples: list[tuple[float, float, float]] = []
+        # The sums of every fit's samples in the window (n and the sums of
+        # x_1, x_2, y, x_1 x_1, x_2 x_2, x_1 x_2, x_1 y, x_2 y), and their
+        # total; the means of x_1, x_2 of the samples of the last fit.
+        self._groups: deque[tuple[float, ...]] = deque()
         self._sums = [0.0] * 9
-        self._adds = 0
-        # n and the sums of x_1, x_2, y of the samples since the last fit; the
-        # means of x_1, x_2 of those of the last fit.
-        self._new = [0.0] * 4
         self._prev: tuple[float, float] | None = None
-        self.fresh = False
 
-    def add(self, x_1: float, x_2: float, y: float) -> None:
-        self._samples.append((x_1, x_2, y))
-        self._update(x_1, x_2, y, 1.0)
-        if len(self._samples) > self._window:
-            self._update(*self._samples.popleft(), -1.0)
-        self._adds += 1
-        if self._adds % self._window == 0:
+    def _take_new(self) -> tuple[float, ...]:
+        """The new samples' sums, into the window."""
+        x_1, x_2, y = zip(*self.samples)
+        group = (
+            float(len(y)),
+            sum(x_1),
+            sum(x_2),
+            sum(y),
+            sum(map(operator.mul, x_1, x_1)),
+            sum(map(operator.mul, x_2, x_2)),
+            sum(map(operator.mul, x_1, x_2)),
+            sum(map(operator.mul, x_1, y)),
+            sum(map(operator.mul, x_2, y)),
+        )
+        self.samples = []
+        self._groups.append(group)
+        self._sums = [a + b for a, b in zip(self._sums, group)]
+        while self._sums[0] - self._groups[0][0] >= self._window:
+            old = self._groups.popleft()
+            self._sums = [a - b for a, b in zip(self._sums, old)]
+        if len(self._groups) == 1:
             # Sums kept by adding and taking away drift: start them again.
-            self._sums = [0.0] * 9
-            for sample in self._samples:
-                self._update(*sample, 1.0)
-        new = self._new
-        new[0] += 1.0
-        new[1] += x_1
-        new[2] += x_2
-        new[3] += y
-        self.fresh = True
-
-    def _update(self, x_1: float, x_2: float, y: float, sign: float) -> None:
-        sums = self._sums
-        for i, value in enumerate(
-            (1.0, x_1, x_2, y, x_1 * x_1, x_2 * x_2, x_1 * x_2, x_1 * y, x_2 * y)
-        ):
-            sums[i] += sign * value
+            self._sums = list(group)
+        return group
 
     def solve(self, coef: tuple[float, float, float]) -> tuple[float, float, float]:
         """The coefficients from the samples, ``coef`` the ones in use."""
-        self.fresh = False
-        n_new, s_1, s_2, s_y = self._new
-        if n_new < _FIT_SAMPLES_MIN:
+        if len(self.samples) < _FIT_SAMPLES_MIN:
             return coef
-        self._new = [0.0] * 4
+        n_new, s_1, s_2, s_y = self._take_new()[:4]
         m_1, m_2 = s_1 / n_new, s_2 / n_new
         prev, self._prev = self._prev, (m_1, m_2)
         _, k_1, k_2 = coef
@@ -754,44 +558,27 @@ class PullPacer:
         self._extra_left = 0.0
         self._extra_at_begin = 0.0
         self._conflict_counted = False
-        # knobs: the deadlines themselves (clock seconds, no step taken off),
-        # the step times less what this rank took beyond the room, and what
-        # the current step has received (partial-sum bytes, as sent and in the
-        # least accurate format) and taken beyond the room. Decided at the
-        # start of a step from the previous step with receives.
-        self._knobs = config.policy == "knobs"
-        # two_slo: decided at the start of a step from its own inputs; the
-        # measurements of knobs (step times, partial sums, dispatches) serve it.
+        # two_slo: decided at the start of a step from its own inputs. The
+        # deadlines themselves (clock seconds, no step taken off); the tokens
+        # of the current step and of the previous step with receives; the
+        # step's end, the times between steps; what the current step has
+        # received (partial-sum bytes), taken beyond the room and may still
+        # take beyond it, and the room of the piece being posted; the step's
+        # micro-batch tokens (padded) and context, its dispatches and rows,
+        # the ranks (Attention, FFN) and MoE layers, and those of the
+        # previous step with receives.
         self._two = config.policy == "two_slo"
-        self._acting = (self._knobs or self._two) and config.act
-        self._two_acting = self._two and config.act
-        self._measures = self._knobs or self._two
+        self._acting = self._two and config.act
         self._deadline_raw: dict[str, float] = {}
-        self._steps_adj: deque[float] = deque(maxlen=config.step_window)
-        # The partial sums of each step in ``_steps_adj``, and the tokens of
-        # the current step and of the previous step with receives.
-        self._steps_combine: deque[float] = deque(maxlen=config.step_window)
         self._step_tokens: int | None = None
         self._prev_tokens: int | None = None
         self._last_end: float | None = None
         self._betweens: deque[float] = deque(maxlen=64)
-        self._step_inbound: list[float] = []
-        self._step_last_inbound: float | None = None
         self._step_combine = 0.0
-        self._step_combine_low = 0.0
         self._step_extra_posted = 0
-        self._piece_room: float | None = None
-        self._prev_gap = 0.0
-        self._prev_gap_full = False
-        self._prev_combine = 0.0
-        self._prev_combine_low = 0.0
         self._extra_plan_left = 0.0
-        # MODEL: the step's micro-batch tokens (padded) and context, its
-        # dispatches and rows, the ranks (Attention, FFN), MoE layers, the
-        # ratios, the previous step computed with its measured bytes, the own
-        # computation times of the step, and the step time in use.
-        self._model = config.model if self._knobs else ""
-        self._model_on = self._acting and self._model == "on"
+        self._piece_room: float | None = None
+        self._prev_combine = 0.0
         self._mb_tokens: list[int] | None = None
         self._step_context: int | None = None
         self._step_dispatch = 0.0
@@ -800,12 +587,6 @@ class PullPacer:
         self._prev_rows = 0
         self._ranks = (1, 1)
         self._layers = 0
-        self._ratios: deque[float] = deque(maxlen=config.step_window)
-        self._gap_ratios: deque[float] = deque(maxlen=config.step_window)
-        self._calc_prev: float | None = None
-        self._step_own: list[float] = []
-        self._step_in_use: float | None = None
-        self.decision = KnobDecision()
         # two_slo: the decision, the coefficients (s), the experts (an FFN
         # rank's, all, a token's), the ratios, the computed step time of the
         # last decision (max(T_rest computed, D / B)) for the next ratio, the
@@ -836,7 +617,7 @@ class PullPacer:
         self._fit_ffn = _Fit(config.fit_window) if self._two and config.fit else None
         self._mb_real: list[int] = []
         self._mb_context: list[float] = []
-        # knobs: the request router's UDP port for every decision (None: off).
+        # two_slo: the request router's UDP port for every decision (None: off).
         self._report_sock: socket.socket | None = None
         if config.report is not None:
             self._report_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -864,7 +645,7 @@ class PullPacer:
         self._totals[read.request_id] = total
 
     def _add_by_deadline(self, read: PendingRead) -> None:
-        """slo, knobs: queue ``read`` after every read due no later than it."""
+        """slo, two_slo: queue ``read`` after every read due no later than it."""
         request_id = read.request_id
         if request_id not in self._deadline:
             start = getattr(read, "ttft_start", None)
@@ -874,7 +655,7 @@ class PullPacer:
             now = self._clock()
             # The first token needs one more step once the KV is in.
             self._deadline[request_id] = now + left - self.step_time
-            if self._measures:
+            if self._two:
                 self._deadline_raw[request_id] = now + left
         order = self._deadline_raw if self._acting else self._deadline
         due = order[request_id]
@@ -911,22 +692,9 @@ class PullPacer:
         return ordered[len(ordered) // 2]
 
     @property
-    def knob_step_time(self) -> float:
-        """knobs: the step time in use, the largest of the recent ones less
-        what this rank took beyond the room (the TPOT SLO until there are a
-        few)."""
-        if len(self._steps_adj) < min(_STEP_SAMPLES_MIN, self.cfg.step_window):
-            return self.cfg.tpot_s
-        return max(self._steps_adj)
-
-    @property
-    def step_had_receives(self) -> bool:
-        """Whether the step that ended last had receives."""
-        return self._last_had_gaps
-
-    @property
     def step_need(self) -> int:
-        """slo: bytes the current step needs for the deadlines."""
+        """slo: bytes the current step needs for the deadlines (two_slo
+        acting: ``K_need``)."""
         return int(self._need)
 
     @property
@@ -936,7 +704,8 @@ class PullPacer:
 
     @property
     def step_extra(self) -> int:
-        """slo: bytes the current step began with beyond the idle time."""
+        """slo: bytes the current step began with beyond the idle time
+        (two_slo acting: the KV planned past the room)."""
         return int(self._extra_at_begin)
 
     @property
@@ -1015,30 +784,14 @@ class PullPacer:
                 self._last_adjusted = adjusted
                 if self._two_calc_prev:
                     self._ratios2.append(adjusted / self._two_calc_prev)
-            if self._knobs:
-                last, idle = self._measured_step(now)
-                self.decision.last_step = last
-                self.decision.idle = idle
-                # What this rank took beyond the room made the step longer.
-                self.decision.last_extra = self._step_extra_posted
-                adjusted = last - self._step_extra_posted / self.rate
-                self._steps_adj.append(max(adjusted, 1e-6))
-                self._steps_combine.append(self._prev_combine)
-                if self._model and self._calc_prev:
-                    self._ratios.append(self._steps_adj[-1] / self._calc_prev)
-                    idle = self._steps_adj[-1] * self.rate - self._prev_combine
-                    if idle > 0 and self._prev_gap_full:
-                        self._gap_ratios.append(self._prev_gap / idle)
-        self._calc_prev = None
         self._two_calc_prev = None
-        if self._model or self._two:
+        if self._two:
             self._mb_tokens = mb_tokens
             self._step_context = context
-        if self._two:
             self._split_micro_batches()
-            if self._fit_attn is not None and self._fit_attn.fresh:
+            if self._fit_attn is not None:
                 self._coef_attn = self._fit_attn.solve(self.coef_attn)
-            if self._fit_ffn is not None and self._fit_ffn.fresh:
+            if self._fit_ffn is not None:
                 self._coef_ffn = self._fit_ffn.solve(self.coef_ffn)
         self._step_extra_posted = 0
         self._step_room = 0.0
@@ -1051,9 +804,7 @@ class PullPacer:
         self._quota = None
         if self.cfg.by_deadline:
             self._plan_step(now)
-        if self._knobs:
-            self._decide(now)
-        elif self._two:
+        if self._two:
             self._view = _format_view() if _format_view is not None else None
             self._decide_two(now)
         if self._reads and self.cfg.paced_in_gaps and not self._busy(late=False):
@@ -1094,318 +845,6 @@ class PullPacer:
             due = self._deadline.get(read.request_id, now)
             need = max(need, upto / max(int((due - now) / step), 1))
         self._need = need
-
-    def _decide(self, now: float) -> None:
-        """knobs: the four amounts, the case and what follows from them (see
-        the module docstring); with ``act`` they replace the plan of ``slo``.
-        """
-        cfg = self.cfg
-        rate = self.rate
-        step = self.knob_step_time
-        measured = len(self._steps_adj) >= min(_STEP_SAMPLES_MIN, cfg.step_window)
-        combine, combine_low = self._prev_combine, self._prev_combine_low
-        tokens, prev_tokens = self._step_tokens, self._prev_tokens
-        from_tokens = False
-        slack_step = step
-        if cfg.d_now and tokens is not None and prev_tokens:
-            # The previous step's bytes per token times this step's tokens;
-            # the step times move by the change of the partial sums only.
-            from_tokens = True
-            per_token = tokens / prev_tokens
-            combine, combine_low = combine * per_token, combine_low * per_token
-            if measured:
-                slack_step = max(
-                    t + (combine - c) / rate
-                    for t, c in zip(self._steps_adj, self._steps_combine)
-                )
-        slack = max(cfg.tpot_s - slack_step, 0.0) * rate
-        gap = self._prev_gap
-        model = self._model_values(combine) if self._model else None
-        old_step, old_gap, old_slack = step, gap, slack
-        use_model = self._model_on and model is not None
-        if use_model:
-            step, gap, slack = model["step"], model["gap"], model["slack"]
-        self._step_in_use = step
-        # Requests in deadline order, each with all its KV still to come.
-        left_bytes: dict[str, int] = {}
-        for read in self._reads:
-            rid = read.request_id
-            left_bytes[rid] = left_bytes.get(rid, 0) + read.remaining_bytes
-        order = sorted(left_bytes, key=lambda r: self._deadline_raw.get(r, now))
-        need = 0.0
-        upto = 0
-        least: float | None = None
-        late: set[str] = set()
-        for rid in order:
-            # Time left before the step that gives the first token.
-            left = self._deadline_raw.get(rid, now) - step - now
-            margin = left - left_bytes[rid] / rate
-            if margin < 0:
-                # It cannot make its deadline any more: room only.
-                late.add(rid)
-                continue
-            upto += left_bytes[rid]
-            need = max(need, upto / max(int(left / step), 1))
-            least = margin if least is None else min(least, margin)
-        ratio = 1.0 if least is None else min(max(least / cfg.ttft_s, 0.0), 1.0)
-        cut_max = max(combine - combine_low, 0.0)
-        # SLACK=0 leaves the TPOT slack to the format (the logged K_slack and
-        # the format rule's raising keep the measured one).
-        spend = slack if cfg.use_slack else 0.0
-        # The format's cut: what the deadlines lack past the slack and the
-        # last step's overrun of the TPOT SLO, a TPOT burst (the last step, not
-        # ``step``: a long step stays among the recent ones and would cut again).
-        over = max(self._steps_adj[-1] - cfg.tpot_s, 0.0) if measured else 0.0
-        old_spend = old_slack if cfg.use_slack else 0.0
-        cut = max(need - old_gap - old_spend, 0.0) + over * rate
-        old_cut = cut
-        hold = False
-        if model is not None:
-            # The overrun of the computed step time: lowering the format takes
-            # it off only when the partial sums on the link set the layer
-            # time (the bytes of the overrun) or a micro-batch's round does
-            # (as many times the micro-batches); past it K_avail is short of
-            # it as well. Otherwise new requests wait.
-            spend_m = model["slack"] if cfg.use_slack else 0.0
-            overrun = max(model["step"] - cfg.tpot_s, 0.0)
-            avail = model["gap"] + spend_m
-            over_cut = 0.0
-            if model["regime"] == 4:
-                over_cut = overrun * rate
-                avail -= overrun * rate
-            elif model["regime"] == 5:
-                over_cut = model["m"] * overrun * rate
-                avail -= overrun * rate
-            kv_cut = max(need - avail, 0.0)
-            model["over_cut"], model["kv_cut"] = over_cut, kv_cut
-            model["hold"] = overrun > 0 and model["regime"] <= 3
-            if use_model:
-                cut = max(kv_cut, over_cut)
-                hold = model["hold"]
-        if cut <= 0:
-            case = 1 if need <= gap else 2
-        elif cut <= cut_max:
-            case = 3
-        else:
-            case = 4
-        # Beyond the room: only what the deadlines lack, within the TPOT slack;
-        # past it the format makes the room (case 3), past the least accurate
-        # format new requests wait (case 4) unless ON_CONFLICT=ttft takes what
-        # the deadlines need anyway.
-        if case == 1:
-            extra = 0.0
-        elif case == 2:
-            extra = need - gap
-        else:
-            extra = spend
-            if case == 4 and cfg.on_conflict == "ttft":
-                extra = max(need - gap - cut_max, spend)
-        if cfg.prepull and case <= 2:
-            # For comparison: ahead of the deadlines as far as the TTFT is short.
-            extra = max(extra, spend * (1.0 - ratio))
-        d = self.decision
-        d.steps += 1
-        d.step_time = step
-        d.need, d.gap, d.slack = int(need), int(gap), int(slack)
-        d.combine, d.cut_max = int(combine), int(cut_max)
-        d.tokens = -1 if tokens is None else tokens
-        d.prev_tokens = -1 if prev_tokens is None else prev_tokens
-        d.measured_combine = int(self._prev_combine)
-        d.from_tokens, d.slack_step = from_tokens, slack_step
-        d.bound = int(cfg.tpot_s * rate - combine)
-        d.case, d.ttft_ratio, d.extra, d.cut = case, ratio, int(extra), int(cut)
-        d.waiting = len(left_bytes)
-        d.hold = hold
-        if model is not None:
-            self._note_model(model, old_step, old_gap, old_slack, old_cut)
-        # Only a rank that receives partial sums (an AFD Attention rank); an
-        # overrun the format cannot take off holds as case 4.
-        if self._report_sock is not None and self._gaps_per_step:
-            told = 4 if hold else case
-            message = f"{self._report_head} {d.steps} {told} {sum(left_bytes.values())}"
-            try:
-                self._report_sock.sendto(message.encode(), self._report_addr)
-            except OSError:
-                self.reports_failed += 1
-        if self._acting:
-            self._need = need
-            self._extra_left = extra
-            self._extra_at_begin = extra
-            self._extra_plan_left = extra
-            if case == 4 and measured:
-                self.conflicts += 1
-            if late and len(late) < len(left_bytes):
-                # The requests that can still make their deadline go first.
-                self._reads = deque(
-                    [r for r in self._reads if r.request_id not in late]
-                    + [r for r in self._reads if r.request_id in late]
-                )
-
-    def _model_values(self, combine: float) -> dict[str, Any] | None:
-        """MODEL: this step's computed terms and step time, the ratios, and
-        the step time, ``K_gap`` and ``K_slack`` from them (``ready``: enough
-        ratios); None until the micro-batches and the MoE layers are known
-        (``on`` decides as without the model meanwhile)."""
-        inputs = self._model_inputs()
-        if inputs is None:
-            return None
-        cfg = self.cfg
-        rate = self.rate
-        tokens, prev_tokens = self._step_tokens, self._prev_tokens
-        per_token = tokens / prev_tokens if tokens and prev_tokens else 1.0
-        dispatch = self._prev_dispatch * per_token
-        rows = self._prev_rows / self._layers
-        rows_per_token = rows / prev_tokens if prev_tokens else 0.0
-        terms, calc = self._terms(inputs, combine, dispatch, rows_per_token)
-        least = min(_STEP_SAMPLES_MIN, cfg.step_window)
-        ratio = sum(self._ratios) / len(self._ratios) if self._ratios else 1.0
-        ready = len(self._ratios) >= least
-        # Until enough ratios: the step at the TPOT SLO (no K_slack); the
-        # computed step alone would take the idle time for longer than it is.
-        step = calc * ratio if ready else cfg.tpot_s
-        if ready and len(self._gap_ratios) >= least:
-            gap_ratio = sum(self._gap_ratios) / len(self._gap_ratios)
-            gap = max((step * rate - combine) * gap_ratio, 0.0)
-        else:
-            # Until the gap is measured against the computation: the measured.
-            gap_ratio = 0.0
-            gap = self._prev_gap
-        return {
-            "inputs": inputs,
-            "ready": ready,
-            "m": len(inputs[0]),
-            "terms": terms,
-            "calc": calc,
-            "ratio": ratio,
-            "gap_ratio": gap_ratio,
-            "regime": 1 + max(range(5), key=lambda i: terms[i]),
-            "dispatch": dispatch,
-            "rows_per_token": rows_per_token,
-            "step": step,
-            "gap": gap,
-            "slack": max(cfg.tpot_s - step, 0.0) * rate,
-            "over_cut": 0.0,
-            "kv_cut": 0.0,
-            "hold": False,
-        }
-
-    def _note_model(
-        self,
-        model: dict[str, Any],
-        old_step: float,
-        old_gap: float,
-        old_slack: float,
-        old_cut: float,
-    ) -> None:
-        """MODEL: the computed values into the decision, next to the measured
-        candidates."""
-        d = self.decision
-        mb_tokens, _, context = model["inputs"]
-        d.m, d.layers, d.mb_tokens = len(mb_tokens), self._layers, sum(mb_tokens)
-        d.context = -1 if context is None else context
-        d.rows_per_token, d.regime = model["rows_per_token"], model["regime"]
-        d.terms, d.calc = model["terms"], model["calc"]
-        d.ratio, d.gap_ratio, d.ratios = (
-            model["ratio"],
-            model["gap_ratio"],
-            len(self._ratios),
-        )
-        d.dispatch = int(model["dispatch"])
-        d.model_step = model["step"]
-        d.model_gap, d.model_slack = int(model["gap"]), int(model["slack"])
-        d.over_cut, d.kv_cut = int(model["over_cut"]), int(model["kv_cut"])
-        d.old_step, d.old_gap = old_step, int(old_gap)
-        d.old_slack, d.old_cut = int(old_slack), int(old_cut)
-
-    def _terms(
-        self,
-        inputs: tuple,
-        combine: float,
-        dispatch: float,
-        rows_per_token: float,
-    ) -> tuple[tuple[float, ...], float]:
-        """MODEL: the five terms of a layer (s) and the step time computed
-        from them, for a step's ``inputs`` (micro-batch tokens padded, tokens,
-        context) and its bytes (partial sums and dispatches of the step)."""
-        cfg = self.cfg
-        mb_tokens, tokens, context = inputs
-        m = len(mb_tokens)
-        layers = self._layers
-        rate = self.rate
-        # The real tokens of each micro-batch: the padding is at the end.
-        real, start = [], 0
-        for padded in mb_tokens:
-            real.append(min(max(tokens - start, 0), padded) if tokens else padded)
-            start += padded
-        total = sum(real) or 1
-        ctx = (context or 0) / m
-        a0, a1, a2 = cfg.t_attn
-        f0, f1 = cfg.t_ffn
-        attn_ranks, ffn_ranks = self._ranks
-        terms = [0.0, 0.0, 0.0, 0.0, 0.0]
-        for padded, tok in zip(mb_tokens, real):
-            share = tok / total / layers / rate
-            t_attn = a0 + a1 * padded + a2 * ctx
-            t_ffn = f0 + f1 * tok * rows_per_token * attn_ranks / ffn_ranks
-            t_dispatch = dispatch * share
-            t_combine = combine * share
-            terms[0] += t_attn
-            terms[1] += t_ffn
-            terms[2] += t_dispatch
-            terms[3] += t_combine
-            terms[4] = max(terms[4], t_attn + t_dispatch + t_ffn + t_combine)
-        return tuple(terms), layers * max(terms)
-
-    def _model_inputs(self) -> tuple | None:
-        """MODEL: the current step's inputs for ``_terms`` (None: the
-        micro-batches or the MoE layers are not known)."""
-        if not self._mb_tokens or not self._layers:
-            return None
-        return (self._mb_tokens, self._step_tokens, self._step_context)
-
-    def _finish_knob_step(self) -> None:
-        """knobs: ``K_gap`` and the partial-sum bytes of a step with receives
-        (the room of each receive with the measurements at the step's end)."""
-        cfg = self.cfg
-        rate = self.rate
-        gap = 0.0
-        own = _low(self._own)
-        if own is not None:
-            per = own + cfg.wait_share * (_low(self._waits) or 0.0) - cfg.margin_s
-            gap = sum(max(per - b / rate, 0.0) for b in self._step_inbound)
-        window = _low(self._boundaries)
-        if self._step_last_inbound is not None and window is not None:
-            last = self._step_last_inbound
-            gap += max(window - 2 * cfg.margin_s - last / rate, 0.0)
-        self._prev_gap = gap * rate
-        # MODEL: a K_gap measured with both parts (a ratio from it).
-        self._prev_gap_full = own is not None and window is not None
-        self._prev_combine = self._step_combine
-        self._prev_combine_low = self._step_combine_low
-        self._prev_tokens = self._step_tokens
-        if self._model:
-            self._finish_model_step()
-
-    def _finish_model_step(self) -> None:
-        """MODEL: the MoE layers, the dispatches and rows of the step that
-        ends, and its step time computed with what it measured (logged with
-        its decision)."""
-        d = self.decision
-        d.end_dispatch, d.end_rows = int(self._step_dispatch), self._step_rows
-        d.end_own = _median(self._step_own)
-        if self._mb_tokens:
-            self._layers = max(round(self._gap_i / len(self._mb_tokens)), 1)
-        self._prev_dispatch, self._prev_rows = self._step_dispatch, self._step_rows
-        inputs = self._model_inputs()
-        if inputs is None:
-            return
-        tokens = self._step_tokens or sum(self._mb_tokens or ())
-        rows_per_token = self._prev_rows / self._layers / tokens if tokens else 0.0
-        _, calc = self._terms(
-            inputs, self._prev_combine, self._prev_dispatch, rows_per_token
-        )
-        self._calc_prev = calc
-        d.end_calc = calc
 
     def _decide_two(self, now: float) -> None:
         """two_slo: the step's values, its rule, ``K`` and the position it
@@ -1500,13 +939,13 @@ class PullPacer:
         self._two_step = t_plan if rule else tpot
         # Only a rank that receives partial sums (an AFD Attention rank) and
         # acts: the request router holds new requests while it reports rule 4.
-        if self._report_sock is not None and self._two_acting and self._gaps_per_step:
+        if self._report_sock is not None and self._acting and self._gaps_per_step:
             message = f"{self._report_head} {d.steps} {rule} {waiting}"
             try:
                 self._report_sock.sendto(message.encode(), self._report_addr)
             except OSError:
                 self.reports_failed += 1
-        if self._two_acting:
+        if self._acting:
             self._need = need
             self._extra_left = self._extra_at_begin = extra
             self._extra_plan_left = extra
@@ -1624,9 +1063,7 @@ class PullPacer:
             self._layers = max(round(self._gap_i / len(self._mb_tokens)), 1)
         self._prev_dispatch, self._prev_rows = self._step_dispatch, self._step_rows
 
-    def on_gap(self, inbound_bytes: int, lowest_bytes: int | None = None) -> None:
-        """``inbound_bytes`` just received; ``lowest_bytes``: what they would
-        have been in the least accurate format (None: no other format)."""
+    def on_gap(self, inbound_bytes: int) -> None:
         now = self._clock()
         if self._gap_t is None and self._boundary_quiet:
             if self._step_t0 is not None:
@@ -1645,15 +1082,8 @@ class PullPacer:
         if last:
             self._prev_last_gap_t = now
             self._boundary_quiet = True
-        if self._measures:
+        if self._two:
             self._step_combine += inbound_bytes
-            self._step_combine_low += (
-                inbound_bytes if lowest_bytes is None else lowest_bytes
-            )
-            if last:
-                self._step_last_inbound = self._inbound
-            else:
-                self._step_inbound.append(self._inbound)
         if not self._reads:
             return
         cfg = self.cfg
@@ -1702,8 +1132,6 @@ class PullPacer:
         now = self._clock()
         if self._gap_t is not None:
             self._own.append(now - self._gap_t)
-            if self._model:
-                self._step_own.append(self._own[-1])
             if (
                 self._fit_attn is not None
                 and self._mb_real
@@ -1712,8 +1140,8 @@ class PullPacer:
                 # After a micro-batch's partial sums: its Attention of the
                 # next MoE layer (none after those of the last layer).
                 stage = (self._gap_i - 1) % len(self._mb_real)
-                self._fit_attn.add(
-                    self._mb_real[stage], self._mb_context[stage], self._own[-1]
+                self._fit_attn.samples.append(
+                    (self._mb_real[stage], self._mb_context[stage], self._own[-1])
                 )
         self._wait_t = now
         self._waiting = self.cfg.small_bytes > 0
@@ -1729,11 +1157,11 @@ class PullPacer:
         experts: int = 0,
         top_k: int = 0,
     ) -> None:
-        """MODEL, two_slo: a dispatch of ``nbytes`` in ``rows`` rows went
+        """two_slo: a dispatch of ``nbytes`` in ``rows`` rows went
         out, from one of ``attention_ranks`` to ``ffn_ranks``, each FFN rank
         with ``node_experts`` of the ``experts``, a token choosing ``top_k``
         (0: not known)."""
-        if self._model or self._two:
+        if self._two:
             self._step_dispatch += nbytes
             self._step_rows += rows
             self._ranks = (attention_ranks, ffn_ranks)
@@ -1744,7 +1172,7 @@ class PullPacer:
         """two_slo (FIT): an FFN rank computed a micro-batch of ``rows`` rows
         on ``active`` experts in ``gpu_ns``."""
         if self._fit_ffn is not None and gpu_ns > 0:
-            self._fit_ffn.add(active, rows, gpu_ns * 1e-9)
+            self._fit_ffn.samples.append((active, rows, gpu_ns * 1e-9))
 
     def on_poll(self) -> None:
         if not self._waiting:
@@ -1766,18 +1194,12 @@ class PullPacer:
             self._flying_small = True
 
     def on_step_end(self) -> None:
-        if self._measures:
+        if self._two:
             self._last_end = self._clock()
-            if self._two:
-                self.decision2.end_length = self._last_end - (self._step_t0 or 0.0)
-                self._finish_two_step()
-            elif self._gap_i:
-                self._finish_knob_step()
-            self._step_inbound.clear()
-            self._step_last_inbound = None
-            self._step_combine = self._step_combine_low = 0.0
+            self.decision2.end_length = self._last_end - (self._step_t0 or 0.0)
+            self._finish_two_step()
+            self._step_combine = 0.0
             self._step_dispatch, self._step_rows = 0.0, 0
-            self._step_own = []
         if self._gap_i:
             self._gaps_per_step = self._gap_i
         elif self._reads:
@@ -1834,12 +1256,11 @@ class PullPacer:
         """slo: what a piece takes: the idle room, or more when the deadlines
         need it (an even share of what the step still owes over the receives
         left), the excess within the TPOT slack unless the TTFT wins.
-        knobs (acting): the room and an even share of the step's planned extra
-        (``_decide``); two_slo (acting): the same, ``share`` False: the room
-        only."""
+        two_slo (acting): the room and an even share of what the step takes
+        past it (``_decide_two``); ``share`` False: the room only."""
         room_bytes = max(room_bytes, 0.0)
         receives_left = max(receives_left, 1)
-        if self._two_acting and not share:
+        if self._acting and not share:
             extra = 0.0
         elif self._acting:
             extra = self._extra_plan_left / receives_left
@@ -1888,7 +1309,7 @@ class PullPacer:
         two_slo (acting): what the read leaves of ``budget`` goes to the reads
         after it, and (``capped``) no more than the step's ``K`` left."""
         room, self._piece_room = self._piece_room, None
-        if self._two_acting and capped:
+        if self._acting and capped:
             budget = min(budget, self._k_left)
         if not self._reads or budget <= 0:
             return 0
@@ -1915,18 +1336,15 @@ class PullPacer:
                 self._totals.pop(read.request_id, None)
                 due = self._deadline.pop(read.request_id, None)
                 raw = self._deadline_raw.pop(read.request_id, None)
-                if self._two_acting and raw is not None:
+                if self._acting and raw is not None:
                     due = raw - self._two_step
-                elif self._acting and raw is not None:
-                    in_use = self._step_in_use if self._model_on else None
-                    due = raw - (in_use or self.knob_step_time)
                 if due is not None and self._clock() > due:
                     self.missed += 1
-            if not self._two_acting:
+            if not self._acting:
                 break
         if not posted:
             return 0
-        if self._two_acting:
+        if self._acting:
             self._k_left -= posted
         if room is not None:
             self._step_extra_posted += max(posted - int(room), 0)
@@ -1934,14 +1352,6 @@ class PullPacer:
         self._late_counted = False
         self._flying_small = False
         return posted
-
-
-def _median(samples: list[float]) -> float:
-    """The median (0 without samples)."""
-    if not samples:
-        return 0.0
-    ordered = sorted(samples)
-    return ordered[len(ordered) // 2]
 
 
 def _low(samples: deque[float]) -> float | None:
@@ -1967,15 +1377,15 @@ _active: PullPacer | None = None
 _format_view: Callable[[], FormatView | None] | None = None
 
 
-# Whether the active pacer counts the dispatches (MODEL, two_slo): the
-# communication code reports them only then.
+# Whether the active pacer counts the dispatches (two_slo): the communication
+# code reports them only then.
 dispatch_counted = False
 
 
 def set_active(pacer: PullPacer | None) -> None:
     global _active, dispatch_counted
     _active = pacer
-    dispatch_counted = pacer is not None and (bool(pacer._model) or pacer._two)
+    dispatch_counted = pacer is not None and pacer._two
 
 
 def set_format_view(view: Callable[[], FormatView | None] | None) -> None:
@@ -1984,11 +1394,10 @@ def set_format_view(view: Callable[[], FormatView | None] | None) -> None:
     _format_view = view
 
 
-def on_inbound_gap(nbytes: int, lowest_nbytes: int | None = None) -> None:
-    """It has just received the ``nbytes`` it waited for and goes on to compute
-    (``lowest_nbytes``: their size in the least accurate format, if any)."""
+def on_inbound_gap(nbytes: int) -> None:
+    """It has just received the ``nbytes`` it waited for and goes on to compute."""
     if _active is not None:
-        _active.on_gap(nbytes, lowest_nbytes)
+        _active.on_gap(nbytes)
 
 
 def on_outbound_dispatch(
@@ -2016,18 +1425,10 @@ def on_ffn_sample(gpu_ns: int, active: int, rows: int) -> None:
         _active.on_ffn_sample(gpu_ns, active, rows)
 
 
-def decision() -> KnobDecision | None:
-    """knobs: the decision of the current step, for the format rule (None
-    with another policy or ``ACT=0``)."""
-    if _active is not None and _active._knobs and _active._acting:
-        return _active.decision
-    return None
-
-
 def two_slo_decision() -> TwoSloDecision | None:
     """two_slo: the decision of the current step, for the format rule (None
     with another policy or ``ACT=0``)."""
-    if _active is not None and _active._two_acting:
+    if _active is not None and _active._acting:
         return _active.decision2
     return None
 

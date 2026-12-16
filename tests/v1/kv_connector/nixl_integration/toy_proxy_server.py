@@ -119,17 +119,17 @@ class _KvPaceReports(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, addr) -> None:
         state = self.state
         try:
-            node, pid, step, case, waiting = data.decode().split()
-            case_n, waiting_n, step_n = int(case), int(waiting), int(step)
+            node, pid, step, rule, waiting = data.decode().split()
+            rule_n, waiting_n, step_n = int(rule), int(waiting), int(step)
         except ValueError:
             state.kv_reports_bad += 1
             return
         reports = state.kv_reports.setdefault(node, {})
         before = reports.get(pid)
-        blocked = case_n == 4
+        blocked = rule_n == 4
         first = before[5] if before is not None else step_n
         reports[pid] = (
-            case_n,
+            rule_n,
             waiting_n,
             step_n,
             time.monotonic(),
