@@ -1435,6 +1435,22 @@ def set_format_view(view: Callable[[], FormatView | None] | None) -> None:
     _format_view = view
 
 
+# Software limit of this rank's inbound link (a link_pacer token bucket),
+# shared by the KV READs and the partial sums it receives; None: off
+# (VLLM_NIXL_KV_PULL_PACE_RECV_MBIT, a single host's loopback only).
+_recv_link: Any = None
+
+
+def set_recv_link(link: Any) -> None:
+    global _recv_link
+    _recv_link = link
+
+
+def recv_link() -> Any:
+    """The inbound link limit (``arrival_ns(nbytes, start_ns)``), or None."""
+    return _recv_link
+
+
 def on_inbound_gap(nbytes: int) -> None:
     """It has just received the ``nbytes`` it waited for and goes on to compute."""
     if _active is not None:

@@ -2280,6 +2280,9 @@ class NixlBaseConnectorWorker:
             for handle in handles:
                 try:
                     xfer_state = self.nixl_wrapper.check_xfer_state(handle)
+                    if xfer_state == "DONE" and self._held_on_link(handle):
+                        in_progress.append(handle)
+                        continue
                     if xfer_state == "DONE":
                         # Get telemetry from NIXL
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
@@ -2325,6 +2328,11 @@ class NixlBaseConnectorWorker:
 
     def _kv_step_end(self) -> None:
         """Called once per step, before the finished transfers are collected."""
+
+    def _held_on_link(self, handle: int) -> bool:
+        """Whether a finished transfer still counts as in flight (a software
+        inbound link limit, pull only)."""
+        return False
 
     def _has_pending_reads(self, req_id: str) -> bool:
         """Whether part of the request's KV is still to be posted (paced pull)."""
