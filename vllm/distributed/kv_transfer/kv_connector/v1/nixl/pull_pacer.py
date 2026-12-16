@@ -118,6 +118,15 @@ partial sums also goes to the request router as one UDP datagram
 (``<REPORT_ID> <pid> <step> <rule> <bytes of KV waiting>``), which keeps new
 requests from a node while its last rule is 4.
 
+``VLLM_NIXL_KV_PULL_PACE_SKIP`` (``two_slo``, acting; for comparison): what a
+receive does in a step that takes past the room while the piece before it is
+still coming in. ``1`` (default): it skips its turn, as everywhere else.
+``0``: it posts its piece anyway (a small piece posted while waiting keeps its
+own handling). ``even``: as ``0``, every receive of such a step takes an even
+share of the ``K`` still left, whatever its room, and the next step's
+``T_rest`` sample takes off the KV the step received past its planned room
+(rather than piece by piece).
+
 A step whose end is more than ``TPOT_MS`` before the next step's start was
 followed by an idle engine: its time is its own length plus the low value of
 the recent times between steps.
@@ -197,6 +206,8 @@ class PacerConfig:
       ``<host>:<port>`` of the request router's UDP port that gets every
       decision, and ``VLLM_NIXL_KV_PULL_PACE_REPORT_ID``: the name it knows
       this node by.
+    * ``VLLM_NIXL_KV_PULL_PACE_SKIP`` (``1``, ``two_slo``): ``1``, ``0`` or
+      ``even``; see the module docstring.
     """
 
     def __init__(
@@ -226,6 +237,7 @@ class PacerConfig:
         stretch: bool = True,
         late: str = "",
         b_fixed: bool = False,
+        skip: str = "1",
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -258,6 +270,11 @@ class PacerConfig:
                 )
             if late not in ("", "back"):
                 raise ValueError("VLLM_NIXL_KV_PULL_PACE_LATE must be unset or back")
+        if skip not in ("1", "0", "even") or (skip != "1" and policy != "two_slo"):
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_SKIP must be 1, 0 or even (0 and even "
+                "need the two_slo policy)"
+            )
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
@@ -291,6 +308,7 @@ class PacerConfig:
         self.stretch = stretch
         self.late_back = late == "back"
         self.b_fixed = b_fixed
+        self.skip = skip
 
     @property
     def paced_in_gaps(self) -> bool:
@@ -336,6 +354,7 @@ class PacerConfig:
             stretch=os.environ.get(prefix + "STRETCH", "1") != "0",
             late=os.environ.get(prefix + "LATE", ""),
             b_fixed=os.environ.get(prefix + "B_FIXED", "0") != "0",
+            skip=os.environ.get(prefix + "SKIP", "1"),
         )
 
 
@@ -569,6 +588,10 @@ class PullPacer:
         # previous step with receives.
         self._two = config.policy == "two_slo"
         self._acting = self._two and config.act
+        # SKIP (two_slo, acting): 0 or even posts past a piece in flight in a
+        # step that takes past the room; even also shares K evenly.
+        self._no_skip = self._acting and config.skip != "1"
+        self._even = self._acting and config.skip == "even"
         self._deadline_raw: dict[str, float] = {}
         self._step_tokens: int | None = None
         self._prev_tokens: int | None = None
@@ -1091,7 +1114,9 @@ class PullPacer:
         # for the computation makes room for it. Anything else in flight is
         # late, and nothing is added to it.
         ahead = 0.0
-        if self._busy():
+        if self._no_skip and self._extra_at_begin > 0 and not self._flying_small:
+            self._flying = [h for h in self._flying if self._in_flight(h)]
+        elif self._busy():
             if not self._flying_small or not cfg.paced_in_gaps or last:
                 return
             ahead = cfg.small_bytes / self.rate
@@ -1198,6 +1223,12 @@ class PullPacer:
             self._last_end = self._clock()
             self.decision2.end_length = self._last_end - (self._step_t0 or 0.0)
             self._finish_two_step()
+            d = self.decision2
+            if self._even and d.rule:
+                # SKIP=even: the next T_rest sample takes off what the step
+                # received past the room it planned, not piece by piece.
+                room = max(d.t_rest * d.b - d.d, 0.0)
+                self._step_extra_posted = max(d.end_kv - room, 0.0)
             self._step_combine = 0.0
             self._step_dispatch, self._step_rows = 0.0, 0
         if self._gap_i:
@@ -1260,6 +1291,16 @@ class PullPacer:
         past it (``_decide_two``); ``share`` False: the room only."""
         room_bytes = max(room_bytes, 0.0)
         receives_left = max(receives_left, 1)
+        if self._even and share and self._extra_at_begin > 0:
+            # SKIP=even: an even share of the K left, whatever the room.
+            self._piece_room = room_bytes
+            amount = self._k_left / receives_left
+            extra = max(amount - room_bytes, 0.0)
+            self._extra_left = max(self._extra_left - extra, 0.0)
+            self._extra_plan_left = max(self._extra_plan_left - extra, 0.0)
+            if self._quota is not None:
+                self._quota = max(self._quota, amount)
+            return amount
         if self._acting and not share:
             extra = 0.0
         elif self._acting:
