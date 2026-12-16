@@ -157,7 +157,14 @@ previous step's per position, times this step's tokens over its tokens),
   measured step time). A micro-batch's Attention takes ``a_0 + a_tok x tokens
   + a_ctx x context`` and its FFN computation ``f_0 + f_exp x active experts
   + f_tok x received tokens`` (``T_ATTN_US``, ``T_FFN_US``; without them the
-  bytes read over ``MEM_GBS``).
+  bytes read over ``MEM_GBS``). With ``FIT`` the coefficients are fitted at
+  every step's start to samples: an Attention micro-batch's tokens, context
+  and time from its partial sums to its next wait, measured here, and an FFN
+  rank's active experts, rows and GPU time per micro-batch, which come with
+  the partial sums (``on_ffn_sample``). While the samples since the last fit
+  have the inputs of those before (within 1%), the batch has not changed:
+  the slopes stay and ``a_0``, ``f_0`` are fitted to the new samples; else
+  least squares over the last ``FIT_WINDOW`` samples.
 * ``K_need``: the most that the KV of the requests up to a deadline needs per
   step left before it (earliest deadline first), the steps left being
   ``floor(time left / max(T_rest, D / B)) - 1``, at least 1.
@@ -533,6 +540,95 @@ class KnobDecision:
     end_rows: int = 0
 
 
+# two_slo: a coefficient fit needs this many new samples; an input varies, or
+# has changed, when it is off its mean by more than this share; two inputs
+# move together when their correlation is above this.
+_FIT_SAMPLES_MIN = 8
+_FIT_SPREAD = 0.01
+_FIT_TOGETHER = 0.999
+
+
+def _close(a: float, b: float) -> bool:
+    return abs(a - b) <= _FIT_SPREAD * max(abs(a), abs(b))
+
+
+class _Fit:
+    """two_slo: the coefficients of ``y = c_0 + c_1 x_1 + c_2 x_2``. While the
+    batch does not change (the inputs of the samples since the last fit
+    average within ``_FIT_SPREAD`` of those of the fit before), the slopes
+    stay and ``c_0`` is fitted to the new samples. Otherwise least squares
+    over the last ``window`` samples, where a slope whose input does not vary
+    in them, or that moves with the other input (``x_2`` then), keeps its
+    value. Slopes are at least 0."""
+
+    def __init__(self, window: int) -> None:
+        self._samples: deque[tuple[float, float, float]] = deque()
+        self._window = window
+        # n and the sums of x_1, x_2, y, x_1 x_1, x_2 x_2, x_1 x_2, x_1 y, x_2 y.
+        self._sums = [0.0] * 9
+        self._adds = 0
+        # n and the sums of x_1, x_2, y of the samples since the last fit; the
+        # means of x_1, x_2 of those of the last fit.
+        self._new = [0.0] * 4
+        self._prev: tuple[float, float] | None = None
+        self.fresh = False
+
+    def add(self, x_1: float, x_2: float, y: float) -> None:
+        self._samples.append((x_1, x_2, y))
+        self._update(x_1, x_2, y, 1.0)
+        if len(self._samples) > self._window:
+            self._update(*self._samples.popleft(), -1.0)
+        self._adds += 1
+        if self._adds % self._window == 0:
+            # Sums kept by adding and taking away drift: start them again.
+            self._sums = [0.0] * 9
+            for sample in self._samples:
+                self._update(*sample, 1.0)
+        new = self._new
+        new[0] += 1.0
+        new[1] += x_1
+        new[2] += x_2
+        new[3] += y
+        self.fresh = True
+
+    def _update(self, x_1: float, x_2: float, y: float, sign: float) -> None:
+        sums = self._sums
+        for i, value in enumerate(
+            (1.0, x_1, x_2, y, x_1 * x_1, x_2 * x_2, x_1 * x_2, x_1 * y, x_2 * y)
+        ):
+            sums[i] += sign * value
+
+    def solve(self, coef: tuple[float, float, float]) -> tuple[float, float, float]:
+        """The coefficients from the samples, ``coef`` the ones in use."""
+        self.fresh = False
+        n_new, s_1, s_2, s_y = self._new
+        if n_new < _FIT_SAMPLES_MIN:
+            return coef
+        self._new = [0.0] * 4
+        m_1, m_2 = s_1 / n_new, s_2 / n_new
+        prev, self._prev = self._prev, (m_1, m_2)
+        _, k_1, k_2 = coef
+        if prev is not None and _close(m_1, prev[0]) and _close(m_2, prev[1]):
+            return (s_y / n_new - k_1 * m_1 - k_2 * m_2, k_1, k_2)
+        n, s_1, s_2, s_y, s_11, s_22, s_12, s_1y, s_2y = self._sums
+        m_1, m_2, m_y = s_1 / n, s_2 / n, s_y / n
+        v_11, v_22 = s_11 / n - m_1 * m_1, s_22 / n - m_2 * m_2
+        v_12 = s_12 / n - m_1 * m_2
+        c_1y, c_2y = s_1y / n - m_1 * m_y, s_2y / n - m_2 * m_y
+        moves_1 = v_11 > 0 and v_11 > (_FIT_SPREAD * m_1) ** 2
+        moves_2 = v_22 > 0 and v_22 > (_FIT_SPREAD * m_2) ** 2
+        if moves_1 and moves_2 and v_12 * v_12 < _FIT_TOGETHER**2 * v_11 * v_22:
+            det = v_11 * v_22 - v_12 * v_12
+            k_1 = (c_1y * v_22 - c_2y * v_12) / det
+            k_2 = (c_2y * v_11 - c_1y * v_12) / det
+        elif moves_1:
+            k_1 = (c_1y - k_2 * v_12) / v_11
+        elif moves_2:
+            k_2 = (c_2y - k_1 * v_12) / v_22
+        k_1, k_2 = max(k_1, 0.0), max(k_2, 0.0)
+        return (m_y - k_1 * m_1 - k_2 * m_2, k_1, k_2)
+
+
 @dataclasses.dataclass
 class FormatView:
     """``two_slo``: what the format rule ``two_slo`` tells the pacer at a
@@ -732,6 +828,14 @@ class PullPacer:
         self._raise_streak = 0
         self._view: FormatView | None = None
         self._step_room = 0.0
+        # two_slo (FIT): the samples of a micro-batch's Attention (its tokens,
+        # its context, its own computation measured here) and of an FFN rank's
+        # (active experts, rows received, its GPU time, from the partial sums'
+        # notifications); the real tokens and context of each micro-batch.
+        self._fit_attn = _Fit(config.fit_window) if self._two and config.fit else None
+        self._fit_ffn = _Fit(config.fit_window) if self._two and config.fit else None
+        self._mb_real: list[int] = []
+        self._mb_context: list[float] = []
         # knobs: the request router's UDP port for every decision (None: off).
         self._report_sock: socket.socket | None = None
         if config.report is not None:
@@ -930,6 +1034,12 @@ class PullPacer:
         if self._model or self._two:
             self._mb_tokens = mb_tokens
             self._step_context = context
+        if self._two:
+            self._split_micro_batches()
+            if self._fit_attn is not None and self._fit_attn.fresh:
+                self._coef_attn = self._fit_attn.solve(self.coef_attn)
+            if self._fit_ffn is not None and self._fit_ffn.fresh:
+                self._coef_ffn = self._fit_ffn.solve(self.coef_ffn)
         self._step_extra_posted = 0
         self._step_room = 0.0
         self._last_begin = now
@@ -1441,6 +1551,19 @@ class PullPacer:
         self._raise_streak += 1
         return fit if self._raise_streak >= view.raise_steps else position
 
+    def _split_micro_batches(self) -> None:
+        """two_slo: the real tokens of the step's micro-batches (the padding
+        is at the end) and their share of its context."""
+        mb_tokens, tokens = self._mb_tokens or [], self._step_tokens
+        real, start = [], 0
+        for padded in mb_tokens:
+            real.append(min(max(tokens - start, 0), padded) if tokens else padded)
+            start += padded
+        total = sum(real) or 1
+        context = self._step_context or 0
+        self._mb_real = real
+        self._mb_context = [context * tok / total for tok in real]
+
     def _two_inputs(self) -> tuple | None:
         """two_slo: the step's micro-batch tokens (padded), tokens and context
         (None: the micro-batches or the MoE layers are not known yet)."""
@@ -1454,14 +1577,9 @@ class PullPacer:
         """two_slo: a MoE layer's four terms (s) for the step's micro-batches
         (Attention, FFN, dispatches, partial sums on an FFN rank's port), a
         micro-batch's round (logged only) and ``T_rest`` before the ratio."""
-        mb_tokens, tokens, context = inputs
         layers = self._layers
         b = self.rate
-        # The real tokens of each micro-batch: the padding is at the end.
-        real, start = [], 0
-        for padded in mb_tokens:
-            real.append(min(max(tokens - start, 0), padded) if tokens else padded)
-            start += padded
+        real = self._mb_real
         total = sum(real) or 1
         a_0, a_tok, a_ctx = self.coef_attn
         f_0, f_exp, f_tok = self.coef_ffn
@@ -1470,11 +1588,10 @@ class PullPacer:
         prev_tokens = self._prev_tokens
         visits = self._prev_rows / layers / prev_tokens if prev_tokens else 0.0
         dispatch = self._prev_dispatch * scale / layers
-        ctx = context or 0
         t_attn = t_ffn = round_term = 0.0
-        for tok in real:
+        for tok, ctx in zip(real, self._mb_context):
             share = tok / total
-            attn = a_0 + a_tok * tok + a_ctx * ctx * share
+            attn = a_0 + a_tok * tok + a_ctx * ctx
             sent = attn_ranks * tok
             ffn = (
                 f_0
@@ -1587,6 +1704,17 @@ class PullPacer:
             self._own.append(now - self._gap_t)
             if self._model:
                 self._step_own.append(self._own[-1])
+            if (
+                self._fit_attn is not None
+                and self._mb_real
+                and self._gap_i <= self._gaps_per_step - len(self._mb_real)
+            ):
+                # After a micro-batch's partial sums: its Attention of the
+                # next MoE layer (none after those of the last layer).
+                stage = (self._gap_i - 1) % len(self._mb_real)
+                self._fit_attn.add(
+                    self._mb_real[stage], self._mb_context[stage], self._own[-1]
+                )
         self._wait_t = now
         self._waiting = self.cfg.small_bytes > 0
         self._next_poll = now
@@ -1611,6 +1739,12 @@ class PullPacer:
             self._ranks = (attention_ranks, ffn_ranks)
             if experts:
                 self._experts = (node_experts, experts, top_k)
+
+    def on_ffn_sample(self, gpu_ns: int, active: int, rows: int) -> None:
+        """two_slo (FIT): an FFN rank computed a micro-batch of ``rows`` rows
+        on ``active`` experts in ``gpu_ns``."""
+        if self._fit_ffn is not None and gpu_ns > 0:
+            self._fit_ffn.add(active, rows, gpu_ns * 1e-9)
 
     def on_poll(self) -> None:
         if not self._waiting:
@@ -1873,6 +2007,13 @@ def on_outbound_dispatch(
         _active.on_dispatch(
             nbytes, rows, attention_ranks, ffn_ranks, node_experts, experts, top_k
         )
+
+
+def on_ffn_sample(gpu_ns: int, active: int, rows: int) -> None:
+    """two_slo: an FFN rank's time for a micro-batch, its active experts and
+    the rows it received (from the partial sums' notification)."""
+    if _active is not None:
+        _active.on_ffn_sample(gpu_ns, active, rows)
 
 
 def decision() -> KnobDecision | None:
