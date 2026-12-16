@@ -144,6 +144,26 @@ logger = init_logger(__name__)
 #            computation (ns)
 #   kind 24: a = dispatch bytes computed, b = dispatch bytes the step sent, c =
 #            rows it sent
+# and with ``VLLM_NIXL_KV_PULL_PACE=two_slo``, at every step's start (its
+# decision; times of the terms are those of one MoE layer):
+#   kind 30: a = T_rest (us), b = planned step time T (us), c = the previous
+#            step measured (us, the engine's idle time left out)
+#   kind 31: a = D, b = D_min, c = B (bytes/s)
+#   kind 32: a = K_need, b = planned K, c = KV bytes waiting
+#   kind 33: a = rule (0..4), b = position in use, c = position wanted
+#   kind 34: a = D + K_need - T_P x B, b = K_need - K, c = KV planned past the
+#            room (bytes, each at least 0)
+#   kind 35: a = micro-batches m, b = MoE layers, c = the step's tokens
+#   kind 36: a, b, c = m x t_attn, m x t_ffn, m x t_dispatch (ns)
+#   kind 37: a = m x t_combine on an FFN rank's port (ns), b = a micro-batch's
+#            round (ns, logged only), c = ratio * 1e6 (0: not enough yet)
+#   kind 38: a = a_0 (ns), b = a_tok (ps), c = a_ctx (ps)
+#   kind 39: a = f_0 (ns), b = f_exp (ns), c = f_tok (ps)
+# and at every step's end:
+#   kind 40: a = partial-sum bytes received, b = KV bytes posted, c = the
+#            step's length (us, its start to its end)
+#   kind 41: a = the pieces' rooms (bytes), b = KV posted past the room, c =
+#            requests that could not make their deadline any more
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 

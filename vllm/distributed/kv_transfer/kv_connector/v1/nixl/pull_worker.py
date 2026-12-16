@@ -84,6 +84,60 @@ class _PacedRead:
         return (self.request_id, handle), posted
 
 
+def _model_bytes(
+    vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+) -> tuple[int | None, int | None, int]:
+    """two_slo: the bytes this rank reads for a MoE layer's Attention-side
+    weights (attention, router, shared experts) and an FFN rank for an
+    expert's, from the model's config (None: not known, as with MLA), and the
+    KV bytes of a context token in a layer."""
+    model_config = vllm_config.model_config
+    config = model_config.hf_text_config
+    width = model_config.dtype.itemsize
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
+    kv_token = spec.page_size_bytes // spec.block_size
+    hidden = config.hidden_size
+    inter = getattr(config, "moe_intermediate_size", None)
+    expert = 3 * hidden * inter * width if inter else None
+    experts = next(
+        (
+            getattr(config, name)
+            for name in ("n_routed_experts", "num_experts", "num_local_experts")
+            if getattr(config, name, None)
+        ),
+        None,
+    )
+    if model_config.use_mla or not experts or not inter:
+        return None, expert, kv_token
+    heads = config.num_attention_heads
+    kv_heads = getattr(config, "num_key_value_heads", None) or heads
+    head_dim = getattr(config, "head_dim", None) or hidden // heads
+    attention = hidden * head_dim * (2 * heads + 2 * kv_heads)
+    shared_inter = inter * int(getattr(config, "n_shared_experts", 0) or 0)
+    shared_inter += int(getattr(config, "shared_expert_intermediate_size", 0) or 0)
+    shared = 3 * hidden * shared_inter
+    attn_layer = ((attention + shared) // tp + hidden * experts) * width
+    return attn_layer, expert, kv_token
+
+
+def _note_two_slo(log: Any, d: pull_pacer.TwoSloDecision) -> None:
+    """two_slo: a step's decision as kinds 30 to 39."""
+    t_attn, t_ffn, t_dispatch, t_combine = (int(v * 1e9) for v in d.terms)
+    a_0, a_tok, a_ctx = d.coef_attn
+    f_0, f_exp, f_tok = d.coef_ffn
+    log.note(30, int(d.t_rest * 1e6), int(d.t_plan * 1e6), int(d.last_step * 1e6))
+    log.note(31, d.d, d.d_min, int(d.b))
+    log.note(32, d.need, d.k, d.waiting)
+    log.note(33, d.rule, d.position, d.want)
+    log.note(34, d.over, d.short, d.extra)
+    log.note(35, d.m, d.layers, d.tokens)
+    log.note(36, t_attn, t_ffn, t_dispatch)
+    log.note(37, t_combine, int(d.round * 1e9), int(d.ratio * 1e6))
+    log.note(38, int(a_0 * 1e9), int(a_tok * 1e12), int(a_ctx * 1e12))
+    log.note(39, int(f_0 * 1e9), int(f_exp * 1e9), int(f_tok * 1e12))
+
+
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
 
@@ -124,6 +178,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 ",".join(f"{v * 1e6:g}" for v in pace.t_attn),
                 ",".join(f"{v * 1e6:g}" for v in pace.t_ffn),
             )
+            if pace.policy == "two_slo":
+                self._pacer.set_model_bytes(*_model_bytes(vllm_config, kv_cache_config))
+                attn, ffn = self._pacer.coef_attn, self._pacer.coef_ffn
+                logger.info(
+                    "Paced KV pull two_slo: start a=%s us f=%s us (mem=%.0f GB/s) "
+                    "fit=%s fit_window=%d ratio_window=%d stretch=%s late=%s "
+                    "b_fixed=%s",
+                    ",".join(f"{v * 1e6:g}" for v in attn),
+                    ",".join(f"{v * 1e6:g}" for v in ffn),
+                    pace.mem_rate / 1e9,
+                    pace.fit,
+                    pace.fit_window,
+                    pace.ratio_window,
+                    pace.stretch,
+                    pace.late_back and "back",
+                    pace.b_fixed,
+                )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
         """For the pacer: asked until it answers no, once, for every piece.
@@ -162,6 +233,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             if pacer.cfg.by_deadline:
                 log.note(6, pacer.step_need, pacer.step_posted, pacer.conflicts)
                 log.note(7, int(pacer.step_time * 1e6), pacer.step_extra, pacer.missed)
+        if pacer.cfg.policy == "two_slo" and (log := kv_readlog()) is not None:
+            d = pacer.decision2
+            log.note(40, d.end_combine, d.end_kv, int(d.end_length * 1e6))
+            log.note(41, d.end_room, d.end_extra, d.late)
         if (
             pacer.cfg.policy == "knobs"
             and pacer.step_had_receives
@@ -272,7 +347,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         if self._pacer is not None:
             mb_tokens = None
-            if self._pacer.cfg.model:
+            if self._pacer.cfg.model or self._pacer.cfg.policy == "two_slo":
                 # The step's micro-batches (padded), as the forward splits it.
                 forward = (
                     get_forward_context() if is_forward_context_available() else None
@@ -286,6 +361,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._pacer.on_step_begin(
                 metadata.step_tokens, mb_tokens, metadata.step_context
             )
+            if self._pacer.cfg.policy == "two_slo" and (log := kv_readlog()):
+                _note_two_slo(log, self._pacer.decision2)
 
     def _is_turn2_read_expired(self, meta: ReqMeta) -> bool:
         """Whether D's cached blocks for this turn-2 readback have (nearly) expired."""
