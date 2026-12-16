@@ -564,6 +564,7 @@ class TwoSloDecision:
     position: int = 0
     want: int = 0
     over: int = 0  # D + K_need - T_P x B, at least 0
+    tpot_room: int = 0  # T_P x B - K_need
     short: int = 0  # K_need - K, at least 0
     extra: int = 0  # past the room, planned
     m: int = 0
@@ -1371,6 +1372,7 @@ class PullPacer:
         d.need, d.k, d.waiting = int(need), int(k), waiting
         d.position, d.want = position, want
         d.over = int(max(d_now + need - (bound or tpot) * b, 0.0))
+        d.tpot_room = int(tpot * b - need)
         d.short, d.extra = int(max(need - k, 0.0)) if rule else 0, int(extra)
         d.m = len(inputs[0]) if inputs is not None else 0
         d.layers = self._layers
