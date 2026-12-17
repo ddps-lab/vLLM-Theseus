@@ -142,6 +142,13 @@ logger = init_logger(__name__)
 #   kind 46 (FIX, at the step's start): a = the KV the step takes without
 #            making T_rest longer, b = the most it takes within the step
 #            target, c = the time between steps in use (us, median)
+#   kinds 47 to 51 (POSTLOG, at the step's end, ns): 47 = the receives
+#            (on_gap) that posted: wall, thread CPU, count; 48 = those that
+#            did not; 49 = after a receive that posted, up to the next wait:
+#            wall, thread CPU, and the posts (PendingRead.post) wall; 50 = the
+#            same after one that did not, and the posts' thread CPU; 51 = the
+#            in-flight checks inside the receives: wall, count, and outside
+#            them: wall
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 

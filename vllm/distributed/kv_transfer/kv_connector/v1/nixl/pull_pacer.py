@@ -119,6 +119,10 @@ the fit come only from stages without KV in flight, and the target is ``T_P``
 less the median time between steps (TPOT is the time from a token to the
 next).
 
+``POSTLOG=1`` times, per step, the receives with and without a post (wall
+and thread CPU), the time after them up to the next wait, the posts and the
+in-flight checks; no decision changes.
+
 ``STRETCH=0`` puts ``T_rest`` in the place of ``T_P``; ``LATE=back`` takes the
 requests that cannot make their deadline any more out of ``K_need`` and puts
 them last; ``B_FIXED=1`` keeps ``B`` at ``GBPS``. With
@@ -320,6 +324,7 @@ class PacerConfig:
         end_wait: bool = False,
         fix: bool = False,
         recv_ms_per_mb: float = 1.0,
+        postlog: bool = False,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -413,6 +418,7 @@ class PacerConfig:
         self.fix = fix
         # FIX: Attention host time per received byte (s/B).
         self.recv_s_per_byte = recv_ms_per_mb * 1e-9
+        self.postlog = postlog
 
     @property
     def paced_in_gaps(self) -> bool:
@@ -466,6 +472,7 @@ class PacerConfig:
             end_wait=os.environ.get(prefix + "END_WAIT", "0") != "0",
             fix=os.environ.get(prefix + "FIX", "0") != "0",
             recv_ms_per_mb=_env_float(prefix + "RECV_MS_PER_MB", 1.0),
+            postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
         )
 
 
@@ -684,6 +691,26 @@ class PullPacer:
     ) -> None:
         self.cfg = config
         self._in_flight = in_flight
+        # POSTLOG: per step, the wall and thread CPU ns of the receives with
+        # and without a post, of the time after them up to the next wait,
+        # of the posts and of the in-flight checks (see post_times).
+        self.post_times = [0] * 15
+        self._pl_mark: tuple[int, int, bool] | None = None
+        self._pl_in_gap = False
+        if config.postlog:
+
+            def timed_in_flight(h: Any) -> bool:
+                t0 = time.monotonic_ns()
+                try:
+                    return in_flight(h)
+                finally:
+                    if self._pl_in_gap:
+                        self.post_times[12] += time.monotonic_ns() - t0
+                        self.post_times[13] += 1
+                    else:
+                        self.post_times[14] += time.monotonic_ns() - t0
+
+            self._in_flight = timed_in_flight
         self._clock = clock
         self._wall = wall_clock
         self._reads: deque[PendingRead] = deque()
@@ -1032,6 +1059,9 @@ class PullPacer:
             )
             self._thread.start()
         self.step_looks, self.step_held, self.step_ahead = 0, 0.0, 0
+        if self.cfg.postlog:
+            self.post_times = [0] * 15
+            self._pl_mark = None
         self._step_tokens = tokens
         self._step_posted = 0
         if self._last_begin is not None and self._last_had_gaps:
@@ -1441,6 +1471,24 @@ class PullPacer:
 
     @_locked
     def on_gap(self, inbound_bytes: int) -> None:
+        if not self.cfg.postlog:
+            self._on_gap(inbound_bytes)
+            return
+        w0, c0, p0 = time.monotonic_ns(), time.thread_time_ns(), self.pieces
+        self._pl_in_gap = True
+        try:
+            self._on_gap(inbound_bytes)
+        finally:
+            self._pl_in_gap = False
+            w1, c1 = time.monotonic_ns(), time.thread_time_ns()
+            posted = self.pieces > p0
+            k = 0 if posted else 3
+            self.post_times[k] += w1 - w0
+            self.post_times[k + 1] += c1 - c0
+            self.post_times[k + 2] += 1
+            self._pl_mark = (w1, c1, posted)
+
+    def _on_gap(self, inbound_bytes: int) -> None:
         now = self._clock()
         if self._gap_t is None and self._boundary_quiet:
             if self._step_t0 is not None:
@@ -1537,6 +1585,12 @@ class PullPacer:
 
     @_locked
     def on_wait(self) -> None:
+        if self._pl_mark is not None:
+            w0, c0, posted = self._pl_mark
+            self._pl_mark = None
+            k = 6 if posted else 8
+            self.post_times[k] += time.monotonic_ns() - w0
+            self.post_times[k + 1] += time.thread_time_ns() - c0
         now = self._clock()
         if self._gap_t is not None:
             self._own.append(now - self._gap_t)
@@ -2042,7 +2096,13 @@ class PullPacer:
         posted = 0
         while self._reads and budget > posted:
             read = self._reads[0]
-            handle, nbytes = read.post(int(min(budget - posted, 2**62)))
+            if self.cfg.postlog:
+                w0, c0 = time.monotonic_ns(), time.thread_time_ns()
+                handle, nbytes = read.post(int(min(budget - posted, 2**62)))
+                self.post_times[10] += time.monotonic_ns() - w0
+                self.post_times[11] += time.thread_time_ns() - c0
+            else:
+                handle, nbytes = read.post(int(min(budget - posted, 2**62)))
             if nbytes <= 0:
                 break
             if handle is not None:
