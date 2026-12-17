@@ -212,7 +212,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "Paced KV pull two_slo: start a=%s us f=%s us (mem=%.0f GB/s) "
                     "fit=%s fit_window=%d ratio_window=%d stretch=%s late=%s "
                     "b_fixed=%s skip=%s fill=%s thread=%s switch_us=%g ahead=%s "
-                    "end_wait=%s fix=%s recv_ms_per_mb=%g postlog=%s gap_after=%s",
+                    "end_wait=%s fix=%s recv_ms_per_mb=%g postlog=%s gap_after=%s "
+                    "cost=%s post_every=%d",
                     ",".join(f"{v * 1e6:g}" for v in attn),
                     ",".join(f"{v * 1e6:g}" for v in ffn),
                     pace.mem_rate / 1e9,
@@ -232,6 +233,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.recv_s_per_byte * 1e9,
                     pace.postlog,
                     pace.gap_after or "off",
+                    pace.cost,
+                    pace.post_every,
                 )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
