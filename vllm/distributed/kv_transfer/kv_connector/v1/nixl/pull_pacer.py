@@ -1295,9 +1295,6 @@ class PullPacer:
             # SKIP=even: an even share of the K left, whatever the room.
             self._piece_room = room_bytes
             amount = self._k_left / receives_left
-            extra = max(amount - room_bytes, 0.0)
-            self._extra_left = max(self._extra_left - extra, 0.0)
-            self._extra_plan_left = max(self._extra_plan_left - extra, 0.0)
             if self._quota is not None:
                 self._quota = max(self._quota, amount)
             return amount
@@ -1318,8 +1315,9 @@ class PullPacer:
                 self.conflicts += 1
             if self.cfg.on_conflict == "tpot":
                 extra = self._extra_left
-        self._extra_left = max(self._extra_left - extra, 0.0)
-        self._extra_plan_left = max(self._extra_plan_left - extra, 0.0)
+        if not self._acting:
+            self._extra_left = max(self._extra_left - extra, 0.0)
+            self._extra_plan_left = max(self._extra_plan_left - extra, 0.0)
         amount = room_bytes + extra
         if self._quota is not None:
             self._quota = max(self._quota, amount)
@@ -1388,8 +1386,12 @@ class PullPacer:
         if self._acting:
             self._k_left -= posted
         if room is not None:
-            self._step_extra_posted += max(posted - int(room), 0)
+            extra = max(posted - int(room), 0)
+            self._step_extra_posted += extra
             self._step_room += room
+            if self._acting:
+                self._extra_left = max(self._extra_left - extra, 0.0)
+                self._extra_plan_left = max(self._extra_plan_left - extra, 0.0)
         self._late_counted = False
         self._flying_small = False
         return posted
