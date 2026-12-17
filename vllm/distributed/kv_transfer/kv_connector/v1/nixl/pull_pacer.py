@@ -160,6 +160,25 @@ at its pieces when partial sums arrive and while it waits, so:
   receive, while the partial sums are late, it posts one small piece at a
   time as before.
 
+THREAD (with FILL): a thread of the pacer's own looks every 100 us while the
+engine computes (its polls look while it waits), so that a completion is seen
+on time and the next window's first piece goes out before the receive even
+when the engine never waits for the partial sums. The interpreter's switch
+interval is set to ``THREAD_SWITCH_US`` so that the thread gets the
+interpreter while the engine runs Python. A lock guards the pacer, pull_worker
+takes it where it releases the handles of finished READs, and the NIXL agent
+synchronizes its calls.
+
+AHEAD (with FILL): at a receive whose window ended in the recent steps with
+no wait long enough for a poll to post the next window's first piece (the
+engine computes past the partial sums), that piece (``alpha`` x ``B``) goes
+out at the receive, after the window's own pieces; the next window counts it.
+
+END_WAIT (with FILL): a step that planned to stretch (rules 2 to 4) and whose
+planned ``K`` has not all come in when its computation ends waits for it, up
+to its planned time (``TPOT_MS`` at most), posting what is left of ``K``
+meanwhile.
+
 A step whose end is more than ``TPOT_MS`` before the next step's start was
 followed by an idle engine: its time is its own length plus the low value of
 the recent times between steps.
@@ -170,10 +189,14 @@ KV at every ``<every>``-th receive (a fixed share per layer). Neither looks at
 the computation time or posts while waiting.
 """
 
+import contextlib
 import dataclasses
+import functools
 import operator
 import os
 import socket
+import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -243,6 +266,10 @@ class PacerConfig:
       ``even``; see the module docstring.
     * ``VLLM_NIXL_KV_PULL_PACE_FILL`` (0, ``two_slo``): 1 places the pieces as
       the module docstring's FILL.
+    * ``VLLM_NIXL_KV_PULL_PACE_THREAD``, ``_AHEAD``, ``_END_WAIT`` (0, with
+      ``FILL``): 1 turns on the module docstring's THREAD, AHEAD, END_WAIT;
+      ``VLLM_NIXL_KV_PULL_PACE_THREAD_SWITCH_US`` (100): the switch interval
+      THREAD sets.
     """
 
     def __init__(
@@ -274,6 +301,10 @@ class PacerConfig:
         b_fixed: bool = False,
         skip: str = "1",
         fill: bool = False,
+        thread: bool = False,
+        thread_switch_us: float = 100.0,
+        ahead: bool = False,
+        end_wait: bool = False,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -315,6 +346,12 @@ class PacerConfig:
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_FILL=1 needs the two_slo policy and SKIP=1"
             )
+        if (thread or ahead or end_wait) and not fill:
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_THREAD, _AHEAD and _END_WAIT need FILL=1"
+            )
+        if thread and thread_switch_us <= 0:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_THREAD_SWITCH_US must be > 0")
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
@@ -350,6 +387,10 @@ class PacerConfig:
         self.b_fixed = b_fixed
         self.skip = skip
         self.fill = fill
+        self.thread = thread
+        self.thread_switch_s = thread_switch_us * 1e-6
+        self.ahead = ahead
+        self.end_wait = end_wait
 
     @property
     def paced_in_gaps(self) -> bool:
@@ -397,6 +438,10 @@ class PacerConfig:
             b_fixed=os.environ.get(prefix + "B_FIXED", "0") != "0",
             skip=os.environ.get(prefix + "SKIP", "1"),
             fill=os.environ.get(prefix + "FILL", "0") != "0",
+            thread=os.environ.get(prefix + "THREAD", "0") != "0",
+            thread_switch_us=_env_float(prefix + "THREAD_SWITCH_US", 100.0),
+            ahead=os.environ.get(prefix + "AHEAD", "0") != "0",
+            end_wait=os.environ.get(prefix + "END_WAIT", "0") != "0",
         )
 
 
@@ -419,6 +464,10 @@ _FILL_TAIL_MIN = 64 * 1024
 _FILL_SPLIT_EVERY = 4
 _FILL_HALVES = 512 * 1024
 _FILL_GAP_MIN_S = 200e-6
+# THREAD: how often the pacer's thread looks; END_WAIT: how often a step that
+# waits for its KV looks.
+_THREAD_TICK_S = 100e-6
+_HOLD_POLL_S = 50e-6
 
 
 # two_slo: a coefficient fit needs this many new samples; an input varies, or
@@ -574,6 +623,17 @@ class TwoSloDecision:
     end_last_gap: float = -1.0
 
 
+def _locked(method: Callable) -> Callable:
+    """Run ``method`` under the pacer's lock (a no-op without THREAD)."""
+
+    @functools.wraps(method)
+    def locked(self: "PullPacer", *args: Any, **kwargs: Any) -> Any:
+        with self.lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class PullPacer:
     """Posts the READs it is given piece by piece (see the module docstring).
 
@@ -679,9 +739,25 @@ class PullPacer:
         self._b_now = config.rate
         self._alpha_now = 0.0
         self._intervals: dict[int, deque[float]] = {}
-        self._window_extra = 0
+        self._window_extra: float = 0
         self.b_sample_count = 0
         self.on_time_step = 0
+        # THREAD: the lock (a no-op without it), the thread and whether it
+        # stops; AHEAD: per receive of the step, the recent waits after it.
+        # Per step: the thread's looks, END_WAIT's wait (seconds) and the
+        # pieces AHEAD posted.
+        self._thread_on = self._fill and config.thread
+        self.lock: Any = (
+            threading.RLock() if self._thread_on else contextlib.nullcontext()
+        )
+        self._thread: threading.Thread | None = None
+        self._thread_stop = False
+        if self._thread_on:
+            sys.setswitchinterval(config.thread_switch_s)
+        self._slot_wait: dict[int, deque[float]] = {}
+        self.step_looks = 0
+        self.step_held = 0.0
+        self.step_ahead = 0
         self._deadline_raw: dict[str, float] = {}
         self._step_tokens: int | None = None
         self._prev_tokens: int | None = None
@@ -752,6 +828,7 @@ class PullPacer:
 
     # -- queue -------------------------------------------------------------
 
+    @_locked
     def add(self, read: PendingRead) -> None:
         if self.cfg.by_deadline:
             self._add_by_deadline(read)
@@ -781,9 +858,11 @@ class PullPacer:
             at -= 1
         self._reads.insert(at, read)
 
+    @_locked
     def pending(self, request_id: str) -> bool:
         return any(r.request_id == request_id for r in self._reads)
 
+    @_locked
     def drop(self, request_id: str) -> None:
         self._reads = deque(r for r in self._reads if r.request_id != request_id)
         self._age.pop(request_id, None)
@@ -791,7 +870,9 @@ class PullPacer:
         self._deadline.pop(request_id, None)
         self._deadline_raw.pop(request_id, None)
 
+    @_locked
     def clear(self) -> None:
+        self._thread_stop = True
         self._reads.clear()
         self._age.clear()
         self._totals.clear()
@@ -856,6 +937,7 @@ class PullPacer:
         """two_slo: ``f_0``, ``f_exp``, ``f_tok`` in use (s)."""
         return self._coef_ffn or (0.0, 0.0, 0.0)
 
+    @_locked
     def set_model_bytes(
         self, attn_layer: int | None, expert: int | None, kv_token_layer: int
     ) -> None:
@@ -881,6 +963,7 @@ class PullPacer:
                 )
             self._coef_ffn = (0.0, expert / mem, 0.0)
 
+    @_locked
     def note_done(self, nbytes: int, seconds: float) -> None:
         """A piece of ``nbytes`` took ``seconds`` from post to completion
         (FILL times the pieces itself)."""
@@ -891,6 +974,7 @@ class PullPacer:
 
     # -- step structure ----------------------------------------------------
 
+    @_locked
     def on_step_begin(
         self,
         tokens: int | None = None,
@@ -901,6 +985,12 @@ class PullPacer:
         ``mb_tokens``: the tokens (padded) of each of its micro-batches;
         ``context``: the context tokens of its requests (None: not known)."""
         now = self._clock()
+        if self._thread_on and self._thread is None:
+            self._thread = threading.Thread(
+                target=self._thread_main, name="kv-pull-pacer", daemon=True
+            )
+            self._thread.start()
+        self.step_looks, self.step_held, self.step_ahead = 0, 0.0, 0
         self._step_tokens = tokens
         self._step_posted = 0
         if self._last_begin is not None and self._last_had_gaps:
@@ -1211,6 +1301,7 @@ class PullPacer:
             self._layers = max(round(self._gap_i / len(self._mb_tokens)), 1)
         self._prev_dispatch, self._prev_rows = self._step_dispatch, self._step_rows
 
+    @_locked
     def on_gap(self, inbound_bytes: int) -> None:
         now = self._clock()
         if self._gap_t is None and self._boundary_quiet:
@@ -1218,8 +1309,9 @@ class PullPacer:
                 self._first_gaps.append(now - self._step_t0)
             if self._prev_last_gap_t is not None:
                 self._boundaries.append(now - self._prev_last_gap_t)
-        if self._wait_t is not None and self._gap_t is not None:
-            self._waits.append(now - self._wait_t)
+        waited = None if self._wait_t is None else now - self._wait_t
+        if waited is not None and self._gap_t is not None:
+            self._waits.append(waited)
         self._wait_t = None
         if self._mark_first is None:
             self._mark_first = now
@@ -1238,6 +1330,8 @@ class PullPacer:
                 seen = min(seen, est)
             times = self._intervals.setdefault(self._gap_i, deque(maxlen=8))
             times.append(seen)
+            waits = self._slot_wait.setdefault(self._gap_i, deque(maxlen=8))
+            waits.append(waited or 0.0)
         if self._fill:
             self._window_extra = self._step_extra_posted
             self._pre_q = None
@@ -1303,6 +1397,7 @@ class PullPacer:
             else:
                 self._take(room * self.rate)
 
+    @_locked
     def on_wait(self) -> None:
         now = self._clock()
         if self._gap_t is not None:
@@ -1324,6 +1419,7 @@ class PullPacer:
         self._waiting = self.cfg.small_bytes > 0 or self._fill
         self._next_poll = now
 
+    @_locked
     def on_dispatch(
         self,
         nbytes: int,
@@ -1345,12 +1441,14 @@ class PullPacer:
             if experts:
                 self._experts = (node_experts, experts, top_k)
 
+    @_locked
     def on_ffn_sample(self, gpu_ns: int, active: int, rows: int) -> None:
         """two_slo (FIT): an FFN rank computed a micro-batch of ``rows`` rows
         on ``active`` experts in ``gpu_ns``."""
         if self._fit_ffn is not None and gpu_ns > 0:
             self._fit_ffn.samples.append((active, rows, gpu_ns * 1e-9))
 
+    @_locked
     def on_poll(self) -> None:
         if not self._waiting:
             return
@@ -1373,6 +1471,7 @@ class PullPacer:
             self._take(self.cfg.small_bytes)
             self._flying_small = True
 
+    @_locked
     def on_step_end(self) -> None:
         if self._two:
             self._last_end = self._clock()
@@ -1409,6 +1508,7 @@ class PullPacer:
         self._gap_left = 0.0
         self._pre_bytes, self._pre_handle = 0, None
 
+    @_locked
     def flush(self, request_id: str | None = None) -> None:
         """Post everything that is waiting (of one request, or of all)."""
         self.flushes += 1
@@ -1517,6 +1617,18 @@ class PullPacer:
         if self._gap_i % _FILL_SPLIT_EVERY == 1 and len(self._own) >= 4:
             wait_at = now + _quantile(self._own, 0.5)
         self._fill_window(now, room, left + 1, wait_at=wait_at, idle=idle)
+        waits = self._slot_wait.get(self._gap_i)
+        if (
+            self.cfg.ahead
+            and waits is not None
+            and len(waits) >= 2
+            and _quantile(waits, 0.5) < self.alpha + 2 * _POLL_EVERY_S
+        ):
+            # The engine will not wait long enough here for a poll to post
+            # the next window's first piece: it goes out now.
+            self._post_ahead()
+            if self._pre_bytes:
+                self.step_ahead += 1
 
     def _fill_window(
         self,
@@ -1567,8 +1679,10 @@ class PullPacer:
         extra = self._step_extra_posted - self._window_extra
         return self._gap_t + _quantile(times, 0.5) + extra / self.rate
 
-    def _fill_poll(self, now: float) -> None:
-        """FILL: a poll while waiting for the receive."""
+    def _fill_poll(self, now: float, small: bool = True) -> None:
+        """FILL: a poll while waiting for the receive (``small``: past the
+        expected receive, small pieces one at a time; not for THREAD's
+        looks while the engine computes)."""
         self._scan(now)
         alpha = self.alpha
         if self._gap_left > 0 and now + alpha < self._fill_until:
@@ -1578,26 +1692,16 @@ class PullPacer:
         if not self._due_set:
             self._due, self._due_set = self._next_receive(), True
         due = self._due
-        b = self.rate
         if (
             due is not None
             and not self._pre_bytes
             and now + alpha + _POLL_EVERY_S >= due
             and now >= self._fill_until
         ):
-            # The next window's first piece, so that its bytes follow the
-            # partial sums with no gap for alpha.
-            nbytes = max(alpha * b, _FILL_MIN_BYTES)
-            self._piece_room = nbytes
-            q_end = self._q_end
-            self._pre_bytes = self._post(nbytes)
-            if self._pre_bytes:
-                self._pre_q = q_end
-            if self._pre_bytes and self._flying:
-                self._pre_handle = self._flying[-1]
+            self._post_ahead()
             return
         late = due if due is not None else self._fill_until
-        if now >= late and not self._flying and self.cfg.small_bytes:
+        if small and now >= late and not self._flying and self.cfg.small_bytes:
             # The receive is late: one small piece at a time.
             if self._quota is not None and self._quota <= 0:
                 self._waiting = False
@@ -1641,6 +1745,67 @@ class PullPacer:
             if not split:
                 break
         return done
+
+    def _post_ahead(self) -> None:
+        """FILL: the next window's first piece, ahead of the receive, so that
+        its bytes follow the partial sums with no gap for alpha."""
+        nbytes = max(self.alpha * self.rate, _FILL_MIN_BYTES)
+        self._piece_room = nbytes
+        q_end = self._q_end
+        self._pre_bytes = self._post(nbytes)
+        if self._pre_bytes:
+            self._pre_q = q_end
+        if self._pre_bytes and self._flying:
+            self._pre_handle = self._flying[-1]
+
+    def _thread_main(self) -> None:
+        while not self._thread_stop:
+            time.sleep(_THREAD_TICK_S)
+            self.thread_tick()
+
+    @_locked
+    def thread_tick(self) -> None:
+        """THREAD: a look of the pacer's own thread; while the engine waits,
+        its polls look instead."""
+        if self._step_t0 is None or self._waiting:
+            return
+        if not self._flying and self._gap_left <= 0 and not self._reads:
+            return
+        self.step_looks += 1
+        self._fill_poll(self._clock(), small=False)
+
+    @_locked
+    def hold_step(self) -> bool:
+        """END_WAIT: whether the step that is ending waits on for its KV (the
+        module docstring); posts what is left of its ``K`` meanwhile."""
+        if not (self._fill and self.cfg.end_wait) or self._step_t0 is None:
+            return False
+        d = self.decision2
+        if d.rule not in (2, 3, 4) or d.k <= 0:
+            return False
+        now = self._clock()
+        end = self._step_t0 + min(d.t_plan, self.cfg.tpot_s)
+        if now >= end:
+            return False
+        self._scan(now)
+        flying = sum(self._fly[h][1] for h in self._flying if h in self._fly)
+        if self._step_posted - flying >= d.k:
+            return False
+        left = d.k - self._step_posted
+        if left >= _FILL_MIN_BYTES and self._reads:
+            self._fill_until = end
+            self._gap_left = float(left)
+            self._gap_room_left = 0.0
+            self._quota = None
+            self._fill_post(now)
+        return bool(self._flying)
+
+    def wait_step(self, sleep: Callable[[float], None] = time.sleep) -> None:
+        """END_WAIT: hold the step's end while ``hold_step`` says so."""
+        t0 = self._clock()
+        while self.hold_step():
+            sleep(_HOLD_POLL_S)
+        self.step_held += self._clock() - t0
 
     # -- posting -----------------------------------------------------------
 

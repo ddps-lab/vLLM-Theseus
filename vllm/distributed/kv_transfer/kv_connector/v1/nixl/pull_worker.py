@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
+import os
+import sys
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -198,7 +200,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 logger.info(
                     "Paced KV pull two_slo: start a=%s us f=%s us (mem=%.0f GB/s) "
                     "fit=%s fit_window=%d ratio_window=%d stretch=%s late=%s "
-                    "b_fixed=%s skip=%s fill=%s",
+                    "b_fixed=%s skip=%s fill=%s thread=%s switch_us=%g ahead=%s "
+                    "end_wait=%s",
                     ",".join(f"{v * 1e6:g}" for v in attn),
                     ",".join(f"{v * 1e6:g}" for v in ffn),
                     pace.mem_rate / 1e9,
@@ -210,6 +213,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.b_fixed,
                     pace.skip,
                     pace.fill,
+                    pace.thread,
+                    sys.getswitchinterval() * 1e6,
+                    pace.ahead,
+                    pace.end_wait,
                 )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
@@ -239,6 +246,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # get_finished reports the failure when it checks the handle.
             return False
 
+    def _nixl_strict_sync(self) -> bool:
+        # THREAD: the pacer's thread posts and checks READs too.
+        return os.environ.get("VLLM_NIXL_KV_PULL_PACE_THREAD", "0") != "0"
+
+    def _pop_done_transfers(self, transfers: dict[str, list[int]]) -> set[str]:
+        # THREAD: the pacer's thread must not ask about a handle released here.
+        pacer = getattr(self, "_pacer", None)
+        if pacer is None:
+            return super()._pop_done_transfers(transfers)
+        with pacer.lock:
+            return super()._pop_done_transfers(transfers)
+
     def _has_pending_reads(self, req_id: str) -> bool:
         return self._pacer is not None and self._pacer.pending(req_id)
 
@@ -257,6 +276,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             return
         before = pacer.pieces
         waiting = pacer.waiting_bytes
+        if pacer.cfg.end_wait:
+            pacer.wait_step()
         pacer.on_step_end()
         if (waiting or pacer.pieces != before) and (log := kv_readlog()) is not None:
             log.note(4, pacer.pieces, pacer.posted_bytes, pacer.waiting_bytes)
@@ -281,6 +302,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     int(pacer.alpha * 1e6),
                     pacer.b_sample_count,
                     pacer.on_time_step,
+                )
+            if pacer.cfg.thread or pacer.cfg.ahead or pacer.cfg.end_wait:
+                log.note(
+                    44,
+                    pacer.step_looks,
+                    int(pacer.step_held * 1e6),
+                    pacer.step_ahead,
                 )
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):

@@ -7,6 +7,7 @@ import logging
 import os
 import queue
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -133,6 +134,9 @@ logger = init_logger(__name__)
 #   kind 43 (VLLM_NIXL_KV_PULL_PACE_FILL=1): a = alpha, the time from posting
 #            a READ to its first bytes (us), b = rate samples taken so far,
 #            c = the step's completions seen on time
+#   kind 44 (THREAD, AHEAD or END_WAIT): a = the looks of the pacer's thread
+#            in the step, b = END_WAIT's wait at the step's end (us), c = the
+#            pieces AHEAD posted in the step
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 
@@ -428,11 +432,19 @@ class NixlBaseConnectorWorker:
         if nixl_agent_config is None:
             config = None
         else:
+            sync: dict[str, Any] = {}
+            if self._nixl_strict_sync():
+                api = sys.modules[nixl_agent_config.__module__]
+                sync["sync_mode"] = api.nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT
             # Enable telemetry by default for NIXL 0.7.1 and above.
             config = (
-                nixl_agent_config(backends=self.nixl_backends, capture_telemetry=True)
+                nixl_agent_config(
+                    backends=self.nixl_backends, capture_telemetry=True, **sync
+                )
                 if len(non_ucx_backends) > 0
-                else nixl_agent_config(num_threads=num_threads, capture_telemetry=True)
+                else nixl_agent_config(
+                    num_threads=num_threads, capture_telemetry=True, **sync
+                )
             )
 
         self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
@@ -2332,6 +2344,11 @@ class NixlBaseConnectorWorker:
             else:
                 transfers[req_id] = in_progress
         return done_req_ids
+
+    def _nixl_strict_sync(self) -> bool:
+        """Whether another thread calls the NIXL agent too (it then
+        synchronizes its calls)."""
+        return False
 
     def _kv_step_end(self) -> None:
         """Called once per step, before the finished transfers are collected."""
