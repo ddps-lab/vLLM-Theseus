@@ -265,6 +265,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             d = pacer.decision2
             log.note(40, d.end_combine, d.end_kv, int(d.end_length * 1e6))
             log.note(41, d.end_room, d.end_extra, d.late)
+            log.note(
+                42,
+                *(
+                    -1 if t < 0 else int(t * 1e6)
+                    for t in (d.end_first_wait, d.end_first_gap, d.end_last_gap)
+                ),
+            )
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):
         self._arrivals.pop(handle, None)

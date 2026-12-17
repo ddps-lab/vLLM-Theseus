@@ -126,6 +126,10 @@ logger = init_logger(__name__)
 #            step's length (us, its start to its end)
 #   kind 41: a = the pieces' rooms (bytes), b = KV posted past the room, c =
 #            requests that could not make their deadline any more
+#   kind 42: a = the first wait for partial sums, b = the first receive, c =
+#            the last receive (us after the step's start, -1: none); with c
+#            of kind 40 and the record's time (the step's end) they place
+#            the step's five moments
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 

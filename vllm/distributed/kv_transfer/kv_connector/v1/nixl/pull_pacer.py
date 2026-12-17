@@ -512,6 +512,11 @@ class TwoSloDecision:
     end_room: int = 0
     end_extra: int = 0
     late: int = 0
+    # Seconds from the step's start to its first wait for partial sums, its
+    # first receive and its last receive (-1: none in the step).
+    end_first_wait: float = -1.0
+    end_first_gap: float = -1.0
+    end_last_gap: float = -1.0
 
 
 class PullPacer:
@@ -601,6 +606,10 @@ class PullPacer:
         self._step_extra_posted = 0
         self._extra_plan_left = 0.0
         self._piece_room: float | None = None
+        # two_slo: the step's first wait, first and last receive (clock).
+        self._mark_wait: float | None = None
+        self._mark_first: float | None = None
+        self._mark_last: float | None = None
         self._prev_combine = 0.0
         self._mb_tokens: list[int] | None = None
         self._step_context: int | None = None
@@ -821,6 +830,7 @@ class PullPacer:
         self._last_begin = now
         self._last_end = None
         self._step_t0 = now
+        self._mark_wait = self._mark_first = self._mark_last = None
         self._gap_t = None
         self._gap_i = 0
         self._waiting = False
@@ -1078,6 +1088,11 @@ class PullPacer:
         d.end_kv = self._step_posted
         d.end_extra = self._step_extra_posted
         d.end_room = int(self._step_room)
+        t0 = self._step_t0 or 0.0
+        d.end_first_wait, d.end_first_gap, d.end_last_gap = (
+            -1.0 if t is None else t - t0
+            for t in (self._mark_wait, self._mark_first, self._mark_last)
+        )
         if not self._gap_i:
             return
         self._prev_combine = self._step_combine
@@ -1096,6 +1111,9 @@ class PullPacer:
         if self._wait_t is not None and self._gap_t is not None:
             self._waits.append(now - self._wait_t)
         self._wait_t = None
+        if self._mark_first is None:
+            self._mark_first = now
+        self._mark_last = now
         self._gap_t = now
         self._gap_i += 1
         self._inbound = float(inbound_bytes)
@@ -1169,6 +1187,8 @@ class PullPacer:
                     (self._mb_real[stage], self._mb_context[stage], self._own[-1])
                 )
         self._wait_t = now
+        if self._mark_wait is None and self._gap_i == 0:
+            self._mark_wait = now
         self._waiting = self.cfg.small_bytes > 0
         self._next_poll = now
 
