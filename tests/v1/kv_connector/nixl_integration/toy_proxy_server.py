@@ -35,9 +35,13 @@ async def lifespan(app: FastAPI):
                 "client": httpx.AsyncClient(
                     timeout=None,
                     base_url=prefiller_base_url,
+                    # [theseus plan22] Drop idle connections before the
+                    # server's keep-alive timeout (5 s) closes them: reusing
+                    # one the server just closed fails with httpx.ReadError.
                     limits=httpx.Limits(
                         max_connections=None,
                         max_keepalive_connections=None,
+                        keepalive_expiry=2.0,
                     ),
                 ),
                 "host": host,
@@ -54,9 +58,13 @@ async def lifespan(app: FastAPI):
                 "client": httpx.AsyncClient(
                     timeout=None,
                     base_url=decoder_base_url,
+                    # [theseus plan22] Drop idle connections before the
+                    # server's keep-alive timeout (5 s) closes them: reusing
+                    # one the server just closed fails with httpx.ReadError.
                     limits=httpx.Limits(
                         max_connections=None,
                         max_keepalive_connections=None,
+                        keepalive_expiry=2.0,
                     ),
                 ),
                 "host": host,
