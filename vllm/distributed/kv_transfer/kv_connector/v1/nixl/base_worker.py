@@ -137,6 +137,8 @@ logger = init_logger(__name__)
 #   kind 44 (THREAD, AHEAD or END_WAIT): a = the looks of the pacer's thread
 #            in the step, b = END_WAIT's wait at the step's end (us), c = the
 #            pieces AHEAD posted in the step
+#   kind 45 (FILL): a = alpha samples taken so far, b = 1 when B is measured
+#            (0: GBPS), c = B samples taken in the step
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 

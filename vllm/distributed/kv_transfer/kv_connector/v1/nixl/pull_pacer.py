@@ -140,7 +140,9 @@ at its pieces when partial sums arrive and while it waits, so:
   between) and with the link kept busy by them (posted at least ``alpha``
   before it). ``alpha``, the time from posting a READ to its first bytes, is
   the median of (time taken - bytes / ``B``) of the pieces posted while no
-  other KV was in flight and done before the next receive.
+  other KV was in flight and done before the next receive. Until four
+  ``alpha`` samples are in, no ``B`` sample is taken (it would count the
+  READ's start in and could hold ``B`` low): ``B`` stays ``GBPS``.
 * A window opens at a receive. It is expected to last the median of the
   recent times from the same receive of the step (layer and micro-batch) to
   the next one; the link is idle for that less the next partial sums'
@@ -741,6 +743,8 @@ class PullPacer:
         self._intervals: dict[int, deque[float]] = {}
         self._window_extra: float = 0
         self.b_sample_count = 0
+        self.b_sample_step = 0
+        self.alpha_sample_count = 0
         self.on_time_step = 0
         # THREAD: the lock (a no-op without it), the thread and whether it
         # stops; AHEAD: per receive of the step, the recent waits after it.
@@ -922,6 +926,11 @@ class PullPacer:
         return max(self._rates)
 
     @property
+    def b_measured(self) -> bool:
+        """FILL: whether ``rate`` is measured (else ``GBPS``)."""
+        return self._fill and not self.cfg.b_fixed and len(self._b_samples) >= 4
+
+    @property
     def alpha(self) -> float:
         """FILL: seconds from posting a READ to its first bytes (0 until
         measured)."""
@@ -1030,6 +1039,7 @@ class PullPacer:
             self._decide_two(now)
         if self._fill:
             self.on_time_step = 0
+            self.b_sample_step = 0
             self._gap_left = 0.0
             self._due_set = False
             if self._reads:
@@ -1554,11 +1564,13 @@ class PullPacer:
                 if alone and since is not None and posted >= since
             ]
             if alphas:
+                self.alpha_sample_count += len(alphas)
                 self._alpha_samples.extend(alphas)
                 self._alpha_now = max(_quantile(self._alpha_samples, 0.5), 0.0)
             chain = self._chain_t
             if (
                 chain is not None
+                and len(self._alpha_samples) >= 4
                 and not unseen
                 and now - chain >= _FILL_GAP_MIN_S
                 and all(info[0] <= chain - self._alpha_now for info in on_time)
@@ -1566,6 +1578,7 @@ class PullPacer:
                 nbytes = sum(i[1] for i in on_time)
                 self._b_samples.append(nbytes / (now - chain))
                 self.b_sample_count += 1
+                self.b_sample_step += 1
                 if len(self._b_samples) >= 4:
                     self._b_now = _quantile(self._b_samples, 0.5)
         if unseen or not still:

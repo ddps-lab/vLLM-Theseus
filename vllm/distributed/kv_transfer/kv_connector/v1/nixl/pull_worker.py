@@ -303,6 +303,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pacer.b_sample_count,
                     pacer.on_time_step,
                 )
+                log.note(
+                    45,
+                    pacer.alpha_sample_count,
+                    int(pacer.b_measured),
+                    pacer.b_sample_step,
+                )
             if pacer.cfg.thread or pacer.cfg.ahead or pacer.cfg.end_wait:
                 log.note(
                     44,
