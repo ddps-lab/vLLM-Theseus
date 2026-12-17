@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
+from collections.abc import Callable
 
 import torch
 
@@ -15,6 +16,15 @@ _THREAD_ID_TO_CONTEXT: dict = {}
 # Here we hardcode the number of microbatches to 2 for default.
 _NUM_UBATCHES: int = 2
 _CURRENT_CONTEXTS: list["UBatchContext | None"] = []
+# Called by a micro-batch thread right after it has handed the CPU to the
+# next one, before it waits for its turn again; it runs while the next thread
+# runs, so it must not touch the forward context, the current stream or CUDA.
+_after_yield_hook: Callable[[], None] | None = None
+
+
+def set_after_yield_hook(hook: Callable[[], None] | None) -> None:
+    global _after_yield_hook
+    _after_yield_hook = hook
 
 
 class UBatchContext:
@@ -100,6 +110,8 @@ class UBatchContext:
         assert not self.cpu_wait_event.is_set()
 
         self.cpu_signal_event.set()
+        if _after_yield_hook is not None:
+            _after_yield_hook()
         self.cpu_wait_event.wait()
         self.cpu_wait_event.clear()
         self._restore_context()

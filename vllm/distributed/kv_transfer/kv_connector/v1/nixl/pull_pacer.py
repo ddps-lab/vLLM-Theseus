@@ -287,6 +287,12 @@ class PacerConfig:
       ``FILL``): 1 turns on the module docstring's THREAD, AHEAD, END_WAIT;
       ``VLLM_NIXL_KV_PULL_PACE_THREAD_SWITCH_US`` (100): the switch interval
       THREAD sets.
+    * ``VLLM_NIXL_KV_PULL_PACE_GAP_AFTER`` ("", "combine", "attention" or
+      "yield"): where a receive is handled (see ``gap_after`` below).
+    * ``VLLM_NIXL_KV_PULL_PACE_SWITCH_US`` (0: unchanged): the interpreter's
+      switch interval (us) to set in this process, so that the Python of a
+      receive handled after its thread's turn ("yield") holds the interpreter
+      from the micro-batch thread now running for at most that long.
     """
 
     def __init__(
@@ -326,6 +332,7 @@ class PacerConfig:
         recv_ms_per_mb: float = 1.0,
         postlog: bool = False,
         gap_after: str = "",
+        switch_us: float = 0.0,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -422,11 +429,16 @@ class PacerConfig:
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
-        # partial sums' gather and sum, "attention": the next attention), as
-        # of the time it came in; "" handles it where it comes in.
-        if gap_after not in ("", "combine", "attention"):
+        # partial sums' gather and sum, "attention": the next attention;
+        # "yield": once its micro-batch thread has handed the CPU to the next
+        # one, outside its turn), as of the time it came in; "" handles it
+        # where it comes in.
+        if gap_after not in ("", "combine", "attention", "yield"):
             raise ValueError(f"unknown GAP_AFTER {gap_after!r}")
         self.gap_after = gap_after
+        if switch_us < 0:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_SWITCH_US must be >= 0")
+        self.switch_s = switch_us * 1e-6
 
     @property
     def paced_in_gaps(self) -> bool:
@@ -482,6 +494,7 @@ class PacerConfig:
             recv_ms_per_mb=_env_float(prefix + "RECV_MS_PER_MB", 1.0),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
             gap_after=os.environ.get(prefix + "GAP_AFTER", "").replace("0", ""),
+            switch_us=_env_float(prefix + "SWITCH_US", 0.0),
         )
 
 
@@ -679,6 +692,87 @@ def _locked(method: Callable) -> Callable:
     return locked
 
 
+class _TurnLock:
+    """GAP_AFTER=yield: the pacer's lock. A micro-batch thread handles its
+    receive under it outside its CPU turn while the thread holding the turn
+    calls the pacer too; that thread never waits for it (see ``_turn``): the
+    calls it cannot make at once are queued, and whoever lets go of the lock
+    makes them first, in order. Reentrant."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._owner: int | None = None
+        self._depth = 0
+        self.deferred: deque[tuple[Callable, tuple, dict]] = deque()
+
+    def acquire(self, blocking: bool = True) -> bool:
+        me = threading.get_ident()
+        if self._owner == me:
+            self._depth += 1
+            return True
+        if not self._lock.acquire(blocking):
+            return False
+        self._owner = me
+        self._depth = 1
+        return True
+
+    def release(self) -> None:
+        if self._depth > 1:
+            self._depth -= 1
+            return
+        try:
+            while self.deferred:
+                method, args, kwargs = self.deferred.popleft()
+                method(*args, **kwargs)
+        finally:
+            self._depth = 0
+            self._owner = None
+            self._lock.release()
+        # A call queued after the last look: make it now if nobody else will.
+        if self.deferred and self.acquire(blocking=False):
+            self.release()
+
+    def __enter__(self) -> "_TurnLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+def _turn(kind: str) -> Callable[[Callable], Callable]:
+    """Like ``_locked``; with GAP_AFTER=yield the method is called by the
+    micro-batch thread holding the CPU turn, which must not wait for the lock:
+    "free" runs it without the lock (bookkeeping only that thread writes),
+    "skip" drops the call if the lock is taken (a poll), "defer" queues it
+    for the lock's holder, as of now (``now``)."""
+
+    def wrap(method: Callable) -> Callable:
+        @functools.wraps(method)
+        def call(self: "PullPacer", *args: Any, **kwargs: Any) -> Any:
+            if not self._yield:
+                with self.lock:
+                    return method(self, *args, **kwargs)
+            if kind == "free":
+                return method(self, *args, **kwargs)
+            if kind == "defer":
+                kwargs.setdefault("now", self._clock())
+            if self.lock.acquire(blocking=False):
+                try:
+                    return method(self, *args, **kwargs)
+                finally:
+                    self.lock.release()
+            if kind == "defer":
+                self.lock.deferred.append((method, (self, *args), kwargs))
+                if self.lock.acquire(blocking=False):
+                    self.lock.release()
+            return None
+
+        return call
+
+    return wrap
+
+
 class PullPacer:
     """Posts the READs it is given piece by piece (see the module docstring).
 
@@ -705,9 +799,10 @@ class PullPacer:
         # of the posts and of the in-flight checks (see post_times).
         self.post_times = [0] * 15
         self._pl_mark: tuple[int, int, bool] | None = None
-        # GAP_AFTER: the receive not handled yet (bytes, time it came in) and
-        # the step's delays from a receive to its handling (s).
-        self._pending_gap: tuple[int, float] | None = None
+        # GAP_AFTER: the receives not handled yet (bytes, time it came in),
+        # one per micro-batch thread with "yield" (key: the thread), else one
+        # (key 0), and the step's delays from a receive to its handling (s).
+        self._pending_gap: dict[int, tuple[int, float]] = {}
         self.gap_delays: list[float] = []
         self._pl_in_gap = False
         if config.postlog:
@@ -818,13 +913,22 @@ class PullPacer:
         # Per step: the thread's looks, END_WAIT's wait (seconds) and the
         # pieces AHEAD posted.
         self._thread_on = self._fill and config.thread
+        # GAP_AFTER=yield calls the pacer from two threads at once too (the
+        # one that handed the CPU over and the one holding the turn now).
+        self._yield = config.gap_after == "yield"
         self.lock: Any = (
-            threading.RLock() if self._thread_on else contextlib.nullcontext()
+            _TurnLock()
+            if self._yield
+            else threading.RLock()
+            if self._thread_on
+            else contextlib.nullcontext()
         )
         self._thread: threading.Thread | None = None
         self._thread_stop = False
         if self._thread_on:
             sys.setswitchinterval(config.thread_switch_s)
+        elif config.switch_s > 0:
+            sys.setswitchinterval(config.switch_s)
         self._slot_wait: dict[int, deque[float]] = {}
         self.step_looks = 0
         self.step_held = 0.0
@@ -1502,18 +1606,39 @@ class PullPacer:
             self.post_times[k + 2] += 1
             self._pl_mark = (w1, c1, posted)
 
+    def _gap_key(self) -> int:
+        return threading.get_ident() if self.cfg.gap_after == "yield" else 0
+
     def defer_gap(self, inbound_bytes: int) -> None:
         """GAP_AFTER: note a receive as it comes in; it is handled at the
-        launch point (``flush_gap``), at the next wait or at the step's end."""
-        if self._pending_gap is not None:
-            self.flush_gap()
-        self._pending_gap = (inbound_bytes, self._clock())
+        launch point (``flush_gap``), at the next wait or at the step's end.
+        With "yield" the thread holding the turn notes it without the lock."""
+        key = self._gap_key()
+        if self._yield and key not in self._pending_gap:
+            self._pending_gap[key] = (inbound_bytes, self._clock())
+            return
+        with self.lock:
+            if key in self._pending_gap:
+                self.flush_gap()
+            self._pending_gap[key] = (inbound_bytes, self._clock())
 
-    def flush_gap(self) -> None:
-        """GAP_AFTER: handle the receive noted by ``defer_gap``, if any, as
-        of the time it came in."""
-        pending, self._pending_gap = self._pending_gap, None
-        if pending is not None:
+    @_locked
+    def flush_gap(self, every: bool = False, before: float | None = None) -> None:
+        """GAP_AFTER: handle the receive noted by ``defer_gap`` in this thread
+        (``every``: in every thread, as at the step's end; ``before``: in
+        every thread, those that came in by then), if any, as of the time it
+        came in, oldest first."""
+        if every or before is not None:
+            noted = sorted(
+                (pending[1], key)
+                for key, pending in list(self._pending_gap.items())
+                if before is None or pending[1] <= before
+            )
+            keys = [key for _, key in noted]
+        else:
+            keys = [self._gap_key()] if self._gap_key() in self._pending_gap else []
+        for key in keys:
+            pending = self._pending_gap.pop(key)
             self.gap_delays.append(self._clock() - pending[1])
             self.on_gap(pending[0], pending[1])
 
@@ -1612,15 +1737,20 @@ class PullPacer:
             else:
                 self._take(room * self.rate)
 
-    @_locked
-    def on_wait(self) -> None:
+    @_turn("defer")
+    def on_wait(self, now: float | None = None) -> None:
+        if self._yield and now is not None:
+            # The receives of the other threads noted before this wait come
+            # first (one may not have been handled outside its turn yet).
+            self.flush_gap(before=now)
         if self._pl_mark is not None:
             w0, c0, posted = self._pl_mark
             self._pl_mark = None
             k = 6 if posted else 8
             self.post_times[k] += time.monotonic_ns() - w0
             self.post_times[k + 1] += time.thread_time_ns() - c0
-        now = self._clock()
+        if now is None:
+            now = self._clock()
         if self._gap_t is not None:
             self._own.append(now - self._gap_t)
             if (
@@ -1641,7 +1771,7 @@ class PullPacer:
         self._waiting = self.cfg.small_bytes > 0 or self._fill
         self._next_poll = now
 
-    @_locked
+    @_turn("free")
     def on_dispatch(
         self,
         nbytes: int,
@@ -1663,14 +1793,14 @@ class PullPacer:
             if experts:
                 self._experts = (node_experts, experts, top_k)
 
-    @_locked
+    @_turn("free")
     def on_ffn_sample(self, gpu_ns: int, active: int, rows: int) -> None:
         """two_slo (FIT): an FFN rank computed a micro-batch of ``rows`` rows
         on ``active`` experts in ``gpu_ns``."""
         if self._fit_ffn is not None and gpu_ns > 0:
             self._fit_ffn.samples.append((active, rows, gpu_ns * 1e-9))
 
-    @_locked
+    @_turn("skip")
     def on_poll(self) -> None:
         if not self._waiting:
             return
@@ -2216,6 +2346,21 @@ def set_active(pacer: PullPacer | None) -> None:
     global _active, dispatch_counted
     _active = pacer
     dispatch_counted = pacer is not None and pacer._two
+    if pacer is not None and pacer.cfg.gap_after == "yield":
+        from vllm.v1.worker import ubatching
+
+        ubatching.set_after_yield_hook(_on_turn_yielded)
+    elif pacer is None:
+        from vllm.v1.worker import ubatching
+
+        ubatching.set_after_yield_hook(None)
+
+
+def _on_turn_yielded() -> None:
+    """GAP_AFTER=yield: a micro-batch thread has just handed the CPU to the
+    next one; the receive it noted is handled now, outside its turn (the
+    pacer touches neither the forward context nor CUDA)."""
+    on_kernels_launched("yield")
 
 
 def set_format_view(view: Callable[[], FormatView | None] | None) -> None:
@@ -2252,8 +2397,12 @@ def on_inbound_gap(nbytes: int) -> None:
 def on_kernels_launched(point: str) -> None:
     """The Attention rank has launched the GPU work of ``point`` ("combine":
     the partial sums' gather and sum; "attention": the next attention) after
-    a receive. GAP_AFTER at that point: the receive is handled now."""
+    a receive, or ("yield") the receive's micro-batch thread has handed the
+    CPU to the next one. GAP_AFTER at that point: the receive is handled
+    now."""
     if _active is not None and _active.cfg.gap_after == point:
+        if point == "yield" and threading.get_ident() not in _active._pending_gap:
+            return
         _active.flush_gap()
 
 
@@ -2293,8 +2442,12 @@ def two_slo_decision() -> TwoSloDecision | None:
 def on_inbound_wait() -> None:
     """Its computation is over; it starts waiting for the next receive."""
     if _active is not None:
-        _active.flush_gap()
-        _active.on_wait()
+        if _active._yield:
+            # on_wait handles the receives noted before it first.
+            _active.on_wait()
+        else:
+            _active.flush_gap()
+            _active.on_wait()
 
 
 def on_inbound_poll() -> None:

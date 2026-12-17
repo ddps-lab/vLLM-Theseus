@@ -281,7 +281,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if pacer is None:
             return
         # GAP_AFTER: a receive not handled yet belongs to this step.
-        pacer.flush_gap()
+        pacer.flush_gap(every=True)
         before = pacer.pieces
         waiting = pacer.waiting_bytes
         if pacer.cfg.end_wait:
