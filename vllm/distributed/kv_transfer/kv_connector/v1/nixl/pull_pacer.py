@@ -325,6 +325,7 @@ class PacerConfig:
         fix: bool = False,
         recv_ms_per_mb: float = 1.0,
         postlog: bool = False,
+        gap_after: str = "",
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -419,6 +420,13 @@ class PacerConfig:
         # FIX: Attention host time per received byte (s/B).
         self.recv_s_per_byte = recv_ms_per_mb * 1e-9
         self.postlog = postlog
+        # GAP_AFTER: a receive is handled (decided and posted) once the
+        # Attention rank has launched the GPU work after it ("combine": the
+        # partial sums' gather and sum, "attention": the next attention), as
+        # of the time it came in; "" handles it where it comes in.
+        if gap_after not in ("", "combine", "attention"):
+            raise ValueError(f"unknown GAP_AFTER {gap_after!r}")
+        self.gap_after = gap_after
 
     @property
     def paced_in_gaps(self) -> bool:
@@ -473,6 +481,7 @@ class PacerConfig:
             fix=os.environ.get(prefix + "FIX", "0") != "0",
             recv_ms_per_mb=_env_float(prefix + "RECV_MS_PER_MB", 1.0),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
+            gap_after=os.environ.get(prefix + "GAP_AFTER", "").replace("0", ""),
         )
 
 
@@ -696,6 +705,10 @@ class PullPacer:
         # of the posts and of the in-flight checks (see post_times).
         self.post_times = [0] * 15
         self._pl_mark: tuple[int, int, bool] | None = None
+        # GAP_AFTER: the receive not handled yet (bytes, time it came in) and
+        # the step's delays from a receive to its handling (s).
+        self._pending_gap: tuple[int, float] | None = None
+        self.gap_delays: list[float] = []
         self._pl_in_gap = False
         if config.postlog:
 
@@ -1062,6 +1075,7 @@ class PullPacer:
         if self.cfg.postlog:
             self.post_times = [0] * 15
             self._pl_mark = None
+        self.gap_delays = []
         self._step_tokens = tokens
         self._step_posted = 0
         if self._last_begin is not None and self._last_had_gaps:
@@ -1470,14 +1484,14 @@ class PullPacer:
         self._prev_dispatch, self._prev_rows = self._step_dispatch, self._step_rows
 
     @_locked
-    def on_gap(self, inbound_bytes: int) -> None:
+    def on_gap(self, inbound_bytes: int, now: float | None = None) -> None:
         if not self.cfg.postlog:
-            self._on_gap(inbound_bytes)
+            self._on_gap(inbound_bytes, now)
             return
         w0, c0, p0 = time.monotonic_ns(), time.thread_time_ns(), self.pieces
         self._pl_in_gap = True
         try:
-            self._on_gap(inbound_bytes)
+            self._on_gap(inbound_bytes, now)
         finally:
             self._pl_in_gap = False
             w1, c1 = time.monotonic_ns(), time.thread_time_ns()
@@ -1488,8 +1502,23 @@ class PullPacer:
             self.post_times[k + 2] += 1
             self._pl_mark = (w1, c1, posted)
 
-    def _on_gap(self, inbound_bytes: int) -> None:
-        now = self._clock()
+    def defer_gap(self, inbound_bytes: int) -> None:
+        """GAP_AFTER: note a receive as it comes in; it is handled at the
+        launch point (``flush_gap``), at the next wait or at the step's end."""
+        if self._pending_gap is not None:
+            self.flush_gap()
+        self._pending_gap = (inbound_bytes, self._clock())
+
+    def flush_gap(self) -> None:
+        """GAP_AFTER: handle the receive noted by ``defer_gap``, if any, as
+        of the time it came in."""
+        pending, self._pending_gap = self._pending_gap, None
+        if pending is not None:
+            self.gap_delays.append(self._clock() - pending[1])
+            self.on_gap(pending[0], pending[1])
+
+    def _on_gap(self, inbound_bytes: int, now: float | None = None) -> None:
+        now = self._clock() if now is None else now
         if self._gap_t is None and self._boundary_quiet:
             if self._step_t0 is not None:
                 self._first_gaps.append(now - self._step_t0)
@@ -2214,7 +2243,18 @@ def recv_link() -> Any:
 def on_inbound_gap(nbytes: int) -> None:
     """It has just received the ``nbytes`` it waited for and goes on to compute."""
     if _active is not None:
-        _active.on_gap(nbytes)
+        if _active.cfg.gap_after:
+            _active.defer_gap(nbytes)
+        else:
+            _active.on_gap(nbytes)
+
+
+def on_kernels_launched(point: str) -> None:
+    """The Attention rank has launched the GPU work of ``point`` ("combine":
+    the partial sums' gather and sum; "attention": the next attention) after
+    a receive. GAP_AFTER at that point: the receive is handled now."""
+    if _active is not None and _active.cfg.gap_after == point:
+        _active.flush_gap()
 
 
 def on_outbound_dispatch(
@@ -2253,6 +2293,7 @@ def two_slo_decision() -> TwoSloDecision | None:
 def on_inbound_wait() -> None:
     """Its computation is over; it starts waiting for the next receive."""
     if _active is not None:
+        _active.flush_gap()
         _active.on_wait()
 
 

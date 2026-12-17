@@ -203,7 +203,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "Paced KV pull two_slo: start a=%s us f=%s us (mem=%.0f GB/s) "
                     "fit=%s fit_window=%d ratio_window=%d stretch=%s late=%s "
                     "b_fixed=%s skip=%s fill=%s thread=%s switch_us=%g ahead=%s "
-                    "end_wait=%s fix=%s recv_ms_per_mb=%g postlog=%s",
+                    "end_wait=%s fix=%s recv_ms_per_mb=%g postlog=%s gap_after=%s",
                     ",".join(f"{v * 1e6:g}" for v in attn),
                     ",".join(f"{v * 1e6:g}" for v in ffn),
                     pace.mem_rate / 1e9,
@@ -222,6 +222,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.fix,
                     pace.recv_s_per_byte * 1e9,
                     pace.postlog,
+                    pace.gap_after or "off",
                 )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
@@ -279,6 +280,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         pacer = self._pacer
         if pacer is None:
             return
+        # GAP_AFTER: a receive not handled yet belongs to this step.
+        pacer.flush_gap()
         before = pacer.pieces
         waiting = pacer.waiting_bytes
         if pacer.cfg.end_wait:
@@ -301,6 +304,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 log.note(49, pt[6], pt[7], pt[10])
                 log.note(50, pt[8], pt[9], pt[11])
                 log.note(51, pt[12], pt[13], pt[14])
+            if pacer.cfg.gap_after and pacer.gap_delays:
+                delays = sorted(pacer.gap_delays)
+                n = len(delays)
+                log.note(
+                    52,
+                    int(delays[n // 2] * 1e9),
+                    int(delays[min(n * 9 // 10, n - 1)] * 1e9),
+                    n,
+                )
             log.note(
                 42,
                 *(

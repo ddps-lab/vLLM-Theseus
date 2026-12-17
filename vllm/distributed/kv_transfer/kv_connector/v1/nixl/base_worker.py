@@ -149,6 +149,8 @@ logger = init_logger(__name__)
 #            same after one that did not, and the posts' thread CPU; 51 = the
 #            in-flight checks inside the receives: wall, count, and outside
 #            them: wall
+#   kind 52 (GAP_AFTER, at the step's end): the delay from a receive to its
+#            handling (ns): median, 90th percentile, count
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 
