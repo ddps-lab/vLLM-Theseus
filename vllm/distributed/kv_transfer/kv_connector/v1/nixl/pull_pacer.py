@@ -127,6 +127,39 @@ share of the ``K`` still left, whatever its room, and the next step's
 ``T_rest`` sample takes off the KV the step received past its planned room
 (rather than piece by piece).
 
+``VLLM_NIXL_KV_PULL_PACE_FILL=1`` (``two_slo``, acting; ``SKIP`` stays 1):
+the same ``K`` and excess per step, placed so that the link stays busy with KV
+up to the end of each window between two partial sums. The engine only looks
+at its pieces when partial sums arrive and while it waits, so:
+
+* A completion counts as seen on time when the look before it, which saw the
+  piece still coming in, is at most ``_ON_TIME_S`` earlier. Only those time
+  the link (NIXL's own transfer time ends when it is looked at). ``B`` is the
+  median of the recent (bytes of the pieces that completed) / (time since the
+  previous on-time completion), both within one window (no partial sums in
+  between) and with the link kept busy by them (posted at least ``alpha``
+  before it). ``alpha``, the time from posting a READ to its first bytes, is
+  the median of (time taken - bytes / ``B``) of the pieces posted while no
+  other KV was in flight and done before the next receive.
+* A window opens at a receive. It is expected to last the median of the
+  recent times from the same receive of the step (layer and micro-batch) to
+  the next one; the link is idle for that less the next partial sums'
+  transfer, and the window ends ``MARGIN_US`` before that (at the step's
+  first and last receives, as without FILL). Its amount is that room plus the
+  receive's share of the step's excess; only what goes past the idle time
+  counts as taken past the room (for the next ``T_rest``). A time seen right
+  after the window's KV ended may have been pushed back by it: its sample is
+  then no more than the window's expected time, so that the estimate settles
+  on the median.
+* At every look it posts what still fits before the window ends: (end -
+  max(now + ``alpha``, the predicted end of the KV in flight)) x ``B``, within
+  the window's amount, the quota and the step's ``K``; a piece in flight is
+  no reason to skip. While waiting, ``alpha`` before the next receive is
+  expected, it posts ``alpha`` x ``B`` of the next window, so that the link
+  does not wait for that READ after the partial sums. Past the expected
+  receive, while the partial sums are late, it posts one small piece at a
+  time as before.
+
 A step whose end is more than ``TPOT_MS`` before the next step's start was
 followed by an idle engine: its time is its own length plus the low value of
 the recent times between steps.
@@ -208,6 +241,8 @@ class PacerConfig:
       this node by.
     * ``VLLM_NIXL_KV_PULL_PACE_SKIP`` (``1``, ``two_slo``): ``1``, ``0`` or
       ``even``; see the module docstring.
+    * ``VLLM_NIXL_KV_PULL_PACE_FILL`` (0, ``two_slo``): 1 places the pieces as
+      the module docstring's FILL.
     """
 
     def __init__(
@@ -238,6 +273,7 @@ class PacerConfig:
         late: str = "",
         b_fixed: bool = False,
         skip: str = "1",
+        fill: bool = False,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -275,6 +311,10 @@ class PacerConfig:
                 "VLLM_NIXL_KV_PULL_PACE_SKIP must be 1, 0 or even (0 and even "
                 "need the two_slo policy)"
             )
+        if fill and (policy != "two_slo" or skip != "1"):
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_FILL=1 needs the two_slo policy and SKIP=1"
+            )
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
@@ -309,6 +349,7 @@ class PacerConfig:
         self.late_back = late == "back"
         self.b_fixed = b_fixed
         self.skip = skip
+        self.fill = fill
 
     @property
     def paced_in_gaps(self) -> bool:
@@ -355,6 +396,7 @@ class PacerConfig:
             late=os.environ.get(prefix + "LATE", ""),
             b_fixed=os.environ.get(prefix + "B_FIXED", "0") != "0",
             skip=os.environ.get(prefix + "SKIP", "1"),
+            fill=os.environ.get(prefix + "FILL", "0") != "0",
         )
 
 
@@ -364,6 +406,19 @@ _RATE_MIN_BYTES = 256 * 1024
 _STEP_SAMPLES_MIN = 4
 # Seconds between two looks at the piece in flight while waiting.
 _POLL_EVERY_S = 50e-6
+# FILL: a completion seen within this of the look that last saw the piece in
+# flight is on time; pieces smaller than this are not posted; at every
+# _FILL_SPLIT_EVERY-th receive the window's end that the engine is expected to
+# wait through goes out as a piece of its own (of at least _FILL_TAIL_MIN),
+# and a poll's amount of at least _FILL_HALVES in two halves, so that two
+# completions are seen one after the other; the times between two on-time
+# completions shorter than _FILL_GAP_MIN_S are no rate sample.
+_ON_TIME_S = 200e-6
+_FILL_MIN_BYTES = 32 * 1024
+_FILL_TAIL_MIN = 64 * 1024
+_FILL_SPLIT_EVERY = 4
+_FILL_HALVES = 512 * 1024
+_FILL_GAP_MIN_S = 200e-6
 
 
 # two_slo: a coefficient fit needs this many new samples; an input varies, or
@@ -597,6 +652,36 @@ class PullPacer:
         # step that takes past the room; even also shares K evenly.
         self._no_skip = self._acting and config.skip != "1"
         self._even = self._acting and config.skip == "even"
+        # FILL (two_slo, acting): per piece in flight [posted, bytes, last
+        # look that saw it in flight, posted with no other KV in flight]; the
+        # predicted end of the KV in flight; the current window's end, what it
+        # may still post and how much of that is room; the rate and alpha
+        # samples; the last on-time completion while the link stayed busy;
+        # per receive of the step, the recent times to the next receive; the
+        # on-time completions of the step.
+        self._fill = self._acting and config.fill
+        self._fly: dict[Any, list[Any]] = {}
+        self._q_end = 0.0
+        self._fill_until = 0.0
+        self._gap_left = 0.0
+        self._gap_room_left = 0.0
+        self._b_samples: deque[float] = deque(maxlen=32)
+        self._alpha_samples: deque[float] = deque(maxlen=16)
+        self._chain_t: float | None = None
+        self._pre_bytes = 0
+        self._pre_handle: Any = None
+        self._pre_q: float | None = None
+        self._window_est: float | None = None
+        # When the receive being waited for is expected (None: not known),
+        # and whether it is computed for the current window.
+        self._due: float | None = None
+        self._due_set = False
+        self._b_now = config.rate
+        self._alpha_now = 0.0
+        self._intervals: dict[int, deque[float]] = {}
+        self._window_extra = 0
+        self.b_sample_count = 0
+        self.on_time_step = 0
         self._deadline_raw: dict[str, float] = {}
         self._step_tokens: int | None = None
         self._prev_tokens: int | None = None
@@ -711,6 +796,7 @@ class PullPacer:
         self._age.clear()
         self._totals.clear()
         self._flying.clear()
+        self._fly.clear()
         self._deadline.clear()
         self._deadline_raw.clear()
 
@@ -748,9 +834,17 @@ class PullPacer:
     def rate(self) -> float:
         """Bytes per second at which KV arrives (largest recent measurement;
         ``GBPS`` with ``B_FIXED``)."""
+        if self._fill and not self.cfg.b_fixed:
+            return self._b_now
         if self.cfg.b_fixed or len(self._rates) < 4:
             return self.cfg.rate
         return max(self._rates)
+
+    @property
+    def alpha(self) -> float:
+        """FILL: seconds from posting a READ to its first bytes (0 until
+        measured)."""
+        return self._alpha_now
 
     @property
     def coef_attn(self) -> tuple[float, float, float]:
@@ -788,7 +882,10 @@ class PullPacer:
             self._coef_ffn = (0.0, expert / mem, 0.0)
 
     def note_done(self, nbytes: int, seconds: float) -> None:
-        """A piece of ``nbytes`` took ``seconds`` from post to completion."""
+        """A piece of ``nbytes`` took ``seconds`` from post to completion
+        (FILL times the pieces itself)."""
+        if self._fill:
+            return
         if nbytes >= _RATE_MIN_BYTES and seconds > 0:
             self._rates.append(nbytes / seconds)
 
@@ -826,6 +923,7 @@ class PullPacer:
             if self._fit_ffn is not None:
                 self._coef_ffn = self._fit_ffn.solve(self.coef_ffn)
         self._step_extra_posted = 0
+        self._window_extra = 0
         self._step_room = 0.0
         self._last_begin = now
         self._last_end = None
@@ -840,7 +938,18 @@ class PullPacer:
         if self._two:
             self._view = _format_view() if _format_view is not None else None
             self._decide_two(now)
-        if self._reads and self.cfg.paced_in_gaps and not self._busy(late=False):
+        if self._fill:
+            self.on_time_step = 0
+            self._gap_left = 0.0
+            self._due_set = False
+            if self._reads:
+                self._scan(now)
+                window = _low(self._first_gaps)
+                room = 0.0
+                if window is not None:
+                    room = window - 2 * self.cfg.margin_s - self._inbound / self.rate
+                self._fill_window(now, room, self._gaps_per_step + 1, share=False)
+        elif self._reads and self.cfg.paced_in_gaps and not self._busy(late=False):
             # Every receive of the step is still ahead of this piece; with
             # two_slo it takes nothing past the room (the receives share it).
             self._boundary_piece(
@@ -1115,6 +1224,24 @@ class PullPacer:
         if self._mark_first is None:
             self._mark_first = now
         self._mark_last = now
+        if self._fill and self._gap_t is not None:
+            # The time from the previous receive of the step to this one. When
+            # these partial sums came in right after the window's KV, the KV
+            # may have pushed them back: the time without it is at most what
+            # was seen, and no more than the window expected (so that the
+            # estimate settles on the median rather than climbing).
+            seen = now - self._gap_t
+            kv_end = self._q_end if self._pre_q is None else self._pre_q
+            est = self._window_est
+            pushed = kv_end + inbound_bytes / self.rate + self.cfg.margin_s >= now
+            if est is not None and pushed:
+                seen = min(seen, est)
+            times = self._intervals.setdefault(self._gap_i, deque(maxlen=8))
+            times.append(seen)
+        if self._fill:
+            self._window_extra = self._step_extra_posted
+            self._pre_q = None
+            self._window_est = None
         self._gap_t = now
         self._gap_i += 1
         self._inbound = float(inbound_bytes)
@@ -1127,6 +1254,10 @@ class PullPacer:
         if self._two:
             self._step_combine += inbound_bytes
         if not self._reads:
+            self._pre_bytes, self._pre_handle = 0, None
+            return
+        if self._fill:
+            self._fill_gap(now, last)
             return
         cfg = self.cfg
         # A small piece posted while waiting may still be coming in: the piece
@@ -1190,7 +1321,7 @@ class PullPacer:
         self._wait_t = now
         if self._mark_wait is None and self._gap_i == 0:
             self._mark_wait = now
-        self._waiting = self.cfg.small_bytes > 0
+        self._waiting = self.cfg.small_bytes > 0 or self._fill
         self._next_poll = now
 
     def on_dispatch(
@@ -1232,6 +1363,9 @@ class PullPacer:
         self._next_poll = now + _POLL_EVERY_S
         if self._gaps_per_step and self._gap_i >= self._gaps_per_step:
             return
+        if self._fill:
+            self._fill_poll(now)
+            return
         if self._quota is not None and self._quota <= 0:
             self._waiting = False
             return
@@ -1272,6 +1406,8 @@ class PullPacer:
         self._wait_t = None
         self._step_t0 = None
         self._waiting = False
+        self._gap_left = 0.0
+        self._pre_bytes, self._pre_handle = 0, None
 
     def flush(self, request_id: str | None = None) -> None:
         """Post everything that is waiting (of one request, or of all)."""
@@ -1282,6 +1418,229 @@ class PullPacer:
                 break
             if not self._post(float("inf"), capped=False):
                 break
+
+    # -- FILL ----------------------------------------------------------------
+
+    def _scan(self, now: float) -> None:
+        """FILL: look at the pieces in flight; time the link with the
+        completions seen on time (see the module docstring)."""
+        if not self._flying:
+            return
+        still: list[Any] = []
+        on_time: list[list[Any]] = []
+        unseen = False
+        for handle in self._flying:
+            info = self._fly.get(handle)
+            if self._in_flight(handle):
+                if info is not None:
+                    info[2] = now
+                still.append(handle)
+                continue
+            self._fly.pop(handle, None)
+            if info is not None and now - info[2] <= _ON_TIME_S:
+                on_time.append(info)
+            else:
+                unseen = True
+        self._flying = still
+        if on_time:
+            self.on_time_step += len(on_time)
+            b = self.rate
+            # No partial sums came in while it was in flight: the receive (or
+            # the step's start) before the look is older than its post.
+            since = self._gap_t if self._gap_t is not None else self._step_t0
+            alphas = [
+                now - posted - nbytes / b
+                for posted, nbytes, _, alone in on_time
+                if alone and since is not None and posted >= since
+            ]
+            if alphas:
+                self._alpha_samples.extend(alphas)
+                self._alpha_now = max(_quantile(self._alpha_samples, 0.5), 0.0)
+            chain = self._chain_t
+            if (
+                chain is not None
+                and not unseen
+                and now - chain >= _FILL_GAP_MIN_S
+                and all(info[0] <= chain - self._alpha_now for info in on_time)
+            ):
+                nbytes = sum(i[1] for i in on_time)
+                self._b_samples.append(nbytes / (now - chain))
+                self.b_sample_count += 1
+                if len(self._b_samples) >= 4:
+                    self._b_now = _quantile(self._b_samples, 0.5)
+        if unseen or not still:
+            self._chain_t = None
+        elif on_time:
+            self._chain_t = now
+        if not still:
+            self._q_end = min(self._q_end, now)
+
+    def _fill_gap(self, now: float, last: bool) -> None:
+        """FILL: the window of the receive just in."""
+        # A rate sample does not take in a receive (the partial sums shared
+        # the link with the KV).
+        self._chain_t = None
+        self._scan(now)
+        if self._flying:
+            # A piece other than the one posted ahead should have been in.
+            ahead = self._pre_handle
+            if any(h is not ahead for h in self._flying):
+                self.late += 1
+        cfg = self.cfg
+        b = self.rate
+        if last:
+            window = _low(self._boundaries)
+            room = 0.0
+            if window is not None:
+                room = window - 2 * cfg.margin_s - self._inbound / b
+            if self._fill_window(now, room, 1):
+                self._boundary_quiet = False
+            return
+        left = 1
+        if self._gaps_per_step:
+            left = max(self._gaps_per_step - self._gap_i, 1)
+            self._quota = max(self.waiting_bytes / left, 64 * 1024)
+        times = self._intervals.get(self._gap_i)
+        room = 0.0
+        idle = None
+        if times is not None and len(times) >= 2:
+            # The link is idle until these partial sums' successor comes in;
+            # the window ends MARGIN_US before that. Only what goes past the
+            # idle time counts as taken past the room.
+            self._window_est = _quantile(times, 0.5)
+            idle = self._window_est - self._inbound / b
+            room = idle - cfg.margin_s
+        elif (own := _low(self._own)) is not None:
+            wait = _low(self._waits) or 0.0
+            room = own + cfg.wait_share * wait - cfg.margin_s - self._inbound / b
+        wait_at = None
+        if self._gap_i % _FILL_SPLIT_EVERY == 1 and len(self._own) >= 4:
+            wait_at = now + _quantile(self._own, 0.5)
+        self._fill_window(now, room, left + 1, wait_at=wait_at, idle=idle)
+
+    def _fill_window(
+        self,
+        now: float,
+        room: float,
+        receives_left: int,
+        share: bool = True,
+        wait_at: float | None = None,
+        idle: float | None = None,
+    ) -> int:
+        """FILL: a window of ``room`` seconds from ``now`` with
+        ``receives_left`` receives of the step ahead (``share``: it takes its
+        share of the step's excess); posts what fits and returns the bytes.
+        The piece posted ahead of the receive counts in the window's room.
+        ``wait_at``: when the engine is expected to start waiting; the
+        window's end from then goes out as two pieces, so that both end while
+        the engine waits (and looks). ``idle``: the window's idle link time,
+        what counts as its room (default ``room``)."""
+        b = self.rate
+        room_bytes = max(room, 0.0) * b
+        amount = self._slo_amount(room_bytes, receives_left, share)
+        self._piece_room = None
+        ahead, self._pre_bytes, self._pre_handle = self._pre_bytes, 0, None
+        idle_bytes = room_bytes if idle is None else max(idle * b, room_bytes)
+        self._gap_room_left = max(idle_bytes - ahead, 0.0)
+        self._gap_left = max(amount - ahead, 0.0)
+        if self._quota is not None:
+            self._quota -= ahead
+        self._fill_until = now + amount / b
+        self._due_set = False
+        tail = 0.0
+        if wait_at is not None and wait_at < self._fill_until:
+            tail = (self._fill_until - wait_at) / 2
+        return self._fill_post(now, tail_s=tail)
+
+    def _next_receive(self) -> float | None:
+        """FILL: when the receive being waited for is expected (None: not
+        known yet)."""
+        if self._gap_t is None:
+            if self._step_t0 is None or len(self._first_gaps) < 4:
+                return None
+            return self._step_t0 + _quantile(self._first_gaps, 0.5)
+        times = self._intervals.get(self._gap_i)
+        if times is None or len(times) < 2:
+            return None
+        # The samples are of windows whose KV did not push the partial sums
+        # back; this window's KV past its idle time does.
+        extra = self._step_extra_posted - self._window_extra
+        return self._gap_t + _quantile(times, 0.5) + extra / self.rate
+
+    def _fill_poll(self, now: float) -> None:
+        """FILL: a poll while waiting for the receive."""
+        self._scan(now)
+        alpha = self.alpha
+        if self._gap_left > 0 and now + alpha < self._fill_until:
+            self._fill_post(now, halves=True)
+            self._due_set = False
+            return
+        if not self._due_set:
+            self._due, self._due_set = self._next_receive(), True
+        due = self._due
+        b = self.rate
+        if (
+            due is not None
+            and not self._pre_bytes
+            and now + alpha + _POLL_EVERY_S >= due
+            and now >= self._fill_until
+        ):
+            # The next window's first piece, so that its bytes follow the
+            # partial sums with no gap for alpha.
+            nbytes = max(alpha * b, _FILL_MIN_BYTES)
+            self._piece_room = nbytes
+            q_end = self._q_end
+            self._pre_bytes = self._post(nbytes)
+            if self._pre_bytes:
+                self._pre_q = q_end
+            if self._pre_bytes and self._flying:
+                self._pre_handle = self._flying[-1]
+            return
+        late = due if due is not None else self._fill_until
+        if now >= late and not self._flying and self.cfg.small_bytes:
+            # The receive is late: one small piece at a time.
+            if self._quota is not None and self._quota <= 0:
+                self._waiting = False
+                return
+            self._take(self.cfg.small_bytes)
+            self._flying_small = True
+
+    def _fill_post(self, now: float, tail_s: float = 0.0, halves: bool = False) -> int:
+        """FILL: post what still fits before the window ends (``tail_s``: its
+        last that many seconds as a piece of their own; ``halves``: in two
+        halves)."""
+        b = self.rate
+        done = pieces = 0
+        while self._gap_left >= _FILL_MIN_BYTES:
+            start = max(now + self.alpha, self._q_end)
+            nbytes = min(self._gap_left, (self._fill_until - start) * b)
+            if self._quota is not None:
+                nbytes = min(nbytes, self._quota)
+            if nbytes < _FILL_MIN_BYTES:
+                break
+            split = False
+            if not pieces:
+                tail_bytes = tail_s * b
+                if tail_bytes >= _FILL_TAIL_MIN and nbytes >= 2 * tail_bytes:
+                    nbytes -= tail_bytes
+                    split = True
+                elif halves and nbytes >= _FILL_HALVES:
+                    nbytes /= 2
+                    split = True
+            self._piece_room = min(nbytes, self._gap_room_left)
+            posted = self._post(nbytes)
+            if posted <= 0:
+                self._gap_left = 0.0
+                break
+            if self._quota is not None:
+                self._quota -= posted
+            self._gap_left -= posted
+            self._gap_room_left = max(self._gap_room_left - posted, 0.0)
+            done += posted
+            pieces += 1
+            if not split:
+                break
+        return done
 
     # -- posting -----------------------------------------------------------
 
@@ -1380,6 +1739,11 @@ class PullPacer:
             if nbytes <= 0:
                 break
             if handle is not None:
+                if self._fill:
+                    now = self._clock()
+                    self._fly[handle] = [now, nbytes, now, not self._flying]
+                    start = max(self._q_end, now + self.alpha)
+                    self._q_end = start + nbytes / self.rate
                 self._flying.append(handle)
             self.pieces += 1
             self.posted_bytes += nbytes
@@ -1416,6 +1780,12 @@ class PullPacer:
         self._late_counted = False
         self._flying_small = False
         return posted
+
+
+def _quantile(samples: deque[float], q: float) -> float:
+    """The ``q`` quantile of ``samples`` (the lower one; not empty)."""
+    ordered = sorted(samples)
+    return ordered[int(q * (len(ordered) - 1))]
 
 
 def _low(samples: deque[float]) -> float | None:

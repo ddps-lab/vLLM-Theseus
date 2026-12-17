@@ -198,7 +198,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 logger.info(
                     "Paced KV pull two_slo: start a=%s us f=%s us (mem=%.0f GB/s) "
                     "fit=%s fit_window=%d ratio_window=%d stretch=%s late=%s "
-                    "b_fixed=%s skip=%s",
+                    "b_fixed=%s skip=%s fill=%s",
                     ",".join(f"{v * 1e6:g}" for v in attn),
                     ",".join(f"{v * 1e6:g}" for v in ffn),
                     pace.mem_rate / 1e9,
@@ -209,6 +209,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.late_back and "back",
                     pace.b_fixed,
                     pace.skip,
+                    pace.fill,
                 )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
@@ -274,6 +275,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     for t in (d.end_first_wait, d.end_first_gap, d.end_last_gap)
                 ),
             )
+            if pacer.cfg.fill:
+                log.note(
+                    43,
+                    int(pacer.alpha * 1e6),
+                    pacer.b_sample_count,
+                    pacer.on_time_step,
+                )
 
     def _handle_failed_transfer(self, req_id: str, handle: int | None):
         self._arrivals.pop(handle, None)

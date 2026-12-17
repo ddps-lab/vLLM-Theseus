@@ -130,6 +130,9 @@ logger = init_logger(__name__)
 #            the last receive (us after the step's start, -1: none); with c
 #            of kind 40 and the record's time (the step's end) they place
 #            the step's five moments
+#   kind 43 (VLLM_NIXL_KV_PULL_PACE_FILL=1): a = alpha, the time from posting
+#            a READ to its first bytes (us), b = rate samples taken so far,
+#            c = the step's completions seen on time
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 
