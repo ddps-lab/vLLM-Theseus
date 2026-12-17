@@ -121,7 +121,9 @@ next).
 
 ``POSTLOG=1`` times, per step, the receives with and without a post (wall
 and thread CPU), the time after them up to the next wait, the posts and the
-in-flight checks; no decision changes.
+in-flight checks, and within the receives the posts' make_prepped_xfer,
+transfer and READ log line and the post calls as a whole; no decision
+changes.
 
 ``STRETCH=0`` puts ``T_rest`` in the place of ``T_P``; ``LATE=back`` takes the
 requests that cannot make their deadline any more out of ``K_need`` and puts
@@ -796,8 +798,11 @@ class PullPacer:
         self._in_flight = in_flight
         # POSTLOG: per step, the wall and thread CPU ns of the receives with
         # and without a post, of the time after them up to the next wait,
-        # of the posts and of the in-flight checks (see post_times).
-        self.post_times = [0] * 15
+        # of the posts and of the in-flight checks, and within the receives
+        # (15..20) the posts' make_prepped_xfer, transfer and READ log line
+        # walls, their number, the post calls' wall (with their bookkeeping)
+        # and transfer's thread CPU (see post_times).
+        self.post_times = [0] * 21
         self._pl_mark: tuple[int, int, bool] | None = None
         # GAP_AFTER: the receives not handled yet (bytes, time it came in),
         # one per micro-batch thread with "yield" (key: the thread), else one
@@ -1177,7 +1182,7 @@ class PullPacer:
             self._thread.start()
         self.step_looks, self.step_held, self.step_ahead = 0, 0.0, 0
         if self.cfg.postlog:
-            self.post_times = [0] * 15
+            self.post_times = [0] * 21
             self._pl_mark = None
         self.gap_delays = []
         self._step_tokens = tokens
@@ -2247,6 +2252,19 @@ class PullPacer:
         """Post up to ``budget`` bytes of the first read; returns the bytes.
         two_slo (acting): what the read leaves of ``budget`` goes to the reads
         after it, and (``capped``) no more than the step's ``K`` left."""
+        if not (self.cfg.postlog and self._pl_in_gap):
+            return self._post_body(budget, capped)
+        w0 = time.monotonic_ns()
+        try:
+            return self._post_body(budget, capped)
+        finally:
+            self.post_times[19] += time.monotonic_ns() - w0
+
+    def postlog_in_gap(self) -> list[int] | None:
+        """POSTLOG: ``post_times`` while a receive is handled, else None."""
+        return self.post_times if self.cfg.postlog and self._pl_in_gap else None
+
+    def _post_body(self, budget: float, capped: bool) -> int:
         room, self._piece_room = self._piece_room, None
         if self._acting and capped:
             budget = min(budget, self._k_left)

@@ -305,6 +305,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 log.note(49, pt[6], pt[7], pt[10])
                 log.note(50, pt[8], pt[9], pt[11])
                 log.note(51, pt[12], pt[13], pt[14])
+                log.note(53, pt[15], pt[16], pt[17])
+                log.note(54, pt[18], pt[19], pt[20])
             if pacer.cfg.gap_after and pacer.gap_delays:
                 delays = sorted(pacer.gap_delays)
                 n = len(delays)
@@ -768,6 +770,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         not be posted."""
         # Prepare transfer with Nixl.
         handle = None
+        pt = self._pacer.postlog_in_gap() if self._pacer is not None else None
         post_start_ns = time.monotonic_ns()
         try:
             handle = self.nixl_wrapper.make_prepped_xfer(
@@ -780,7 +783,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
 
             # Begin async xfer.
-            self.nixl_wrapper.transfer(handle)
+            if pt is None:
+                self.nixl_wrapper.transfer(handle)
+            else:
+                made_ns, cpu0 = time.monotonic_ns(), time.thread_time_ns()
+                self.nixl_wrapper.transfer(handle)
+                sent_ns = time.monotonic_ns()
+                pt[20] += time.thread_time_ns() - cpu0
             if (log := kv_readlog()) is not None:
                 log.posted(
                     handle,
@@ -788,6 +797,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     time.monotonic_ns() - post_start_ns,
                     remote_pp_rank,
                 )
+            if pt is not None:
+                pt[15] += made_ns - post_start_ns
+                pt[16] += sent_ns - made_ns
+                pt[17] += time.monotonic_ns() - sent_ns
+                pt[18] += 1
 
             if self._recv_link is not None:
                 now = time.monotonic_ns()
