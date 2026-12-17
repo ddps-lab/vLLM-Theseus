@@ -213,7 +213,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "fit=%s fit_window=%d ratio_window=%d stretch=%s late=%s "
                     "b_fixed=%s skip=%s fill=%s thread=%s switch_us=%g ahead=%s "
                     "end_wait=%s fix=%s recv_ms_per_mb=%g postlog=%s gap_after=%s "
-                    "cost=%s post_every=%d",
+                    "cost=%s post_every=%d deadline_tpots=%g",
                     ",".join(f"{v * 1e6:g}" for v in attn),
                     ",".join(f"{v * 1e6:g}" for v in ffn),
                     pace.mem_rate / 1e9,
@@ -235,6 +235,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.gap_after or "off",
                     pace.cost,
                     pace.post_every,
+                    pace.deadline_tpots,
                 )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:

@@ -96,7 +96,10 @@ previous step's per position, times this step's tokens over its tokens),
   least squares over the last ``FIT_WINDOW`` samples.
 * ``K_need``: the most that the KV of the requests up to a deadline needs per
   step left before it (earliest deadline first), the steps left being
-  ``floor(time left / max(T_rest, D / B)) - 1``, at least 1.
+  ``floor(time left / max(T_rest, D / B)) - 1``, at least 1. The deadline is
+  the start of the request's TTFT plus ``TTFT_MS``, less ``DEADLINE_TPOTS``
+  (0) times ``TPOT_MS``: once the KV is in, the step that notices it and the
+  first decode step still come before the first token.
 * Rule 1, ``D + K_need <= T_rest x B``: the room of the step, up to
   ``T_rest x B - D``. Rule 2, ``<= T_P x B``: ``K_need``. Rule 3, ``D_min +
   K_need <= T_P x B``, and rule 4, beyond: ``T_P x B - D``. What a step takes
@@ -295,6 +298,9 @@ class PacerConfig:
       switch interval (us) to set in this process, so that the Python of a
       receive handled after its thread's turn ("yield") holds the interpreter
       from the micro-batch thread now running for at most that long.
+    * ``VLLM_NIXL_KV_PULL_PACE_DEADLINE_TPOTS`` (0, ``two_slo``): the
+      deadlines ``K_need`` plans for come that many TPOTs before the TTFT
+      ends (see the module docstring).
     """
 
     def __init__(
@@ -339,6 +345,7 @@ class PacerConfig:
         postlog: bool = False,
         gap_after: str = "",
         switch_us: float = 0.0,
+        deadline_tpots: float = 0.0,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -399,6 +406,11 @@ class PacerConfig:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_* must be >= 0")
         if post_every < 1 or (post_every > 1 and not fill):
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_POST_EVERY > 1 needs FILL=1")
+        if deadline_tpots < 0 or (deadline_tpots > 0 and policy != "two_slo"):
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_DEADLINE_TPOTS must be >= 0, and > 0 "
+                "needs the two_slo policy"
+            )
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
@@ -450,6 +462,9 @@ class PacerConfig:
         # at its last) the windows up to the next such receive, in fewer and
         # larger pieces (1: at every receive its window).
         self.post_every = post_every
+        # DEADLINE_TPOTS: two_slo plans for deadlines that many TPOTs early.
+        self.deadline_s = deadline_tpots * tpot_s
+        self.deadline_tpots = deadline_tpots
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
@@ -523,6 +538,7 @@ class PacerConfig:
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
             gap_after=os.environ.get(prefix + "GAP_AFTER", "").replace("0", ""),
             switch_us=_env_float(prefix + "SWITCH_US", 0.0),
+            deadline_tpots=_env_float(prefix + "DEADLINE_TPOTS", 0.0),
         )
 
 
@@ -1145,7 +1161,7 @@ class PullPacer:
             # The first token needs one more step once the KV is in.
             self._deadline[request_id] = now + left - self.step_time
             if self._two:
-                self._deadline_raw[request_id] = now + left
+                self._deadline_raw[request_id] = now + left - self.cfg.deadline_s
         order = self._deadline_raw if self._acting else self._deadline
         due = order[request_id]
         at = len(self._reads)
