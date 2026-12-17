@@ -237,6 +237,24 @@ def kv_hashlog() -> _KvHashLog | None:
     return _kv_hashlog
 
 
+def _agent_with_pthr_delay(cls: Any, delay_us: int, name: str, config: Any) -> Any:
+    """A NIXL agent whose progress thread pauses ``delay_us`` between polls
+    (``nixl_agent`` sets ``pthrDelay`` to 0 just before it creates the
+    agent, so the bindings' constructor is wrapped for this one call)."""
+    bind = sys.modules[cls.__module__].nixlBind
+    make = bind.nixlAgent
+
+    def with_delay(agent_name: str, agent_config: Any) -> Any:
+        agent_config.pthrDelay = delay_us
+        return make(agent_name, agent_config)
+
+    bind.nixlAgent = with_delay
+    try:
+        return cls(name, config)
+    finally:
+        bind.nixlAgent = make
+
+
 def kv_readlog() -> _KvReadLog | None:
     global _kv_readlog
     if _KV_READLOG_PATH and _kv_readlog is None:
@@ -524,7 +542,23 @@ class NixlBaseConnectorWorker:
                 )
             )
 
-        self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
+        # VLLM_NIXL_PTHR_DELAY_US=<us> (Plan 22, unset: unchanged): the pause
+        # of the agent's progress thread between polls. nixl._api sets it to
+        # 0, so the thread polls UCX without a pause and keeps a CPU busy even
+        # when idle, which on a small host slows the model threads.
+        pthr_delay = os.environ.get("VLLM_NIXL_PTHR_DELAY_US", "")
+        if pthr_delay:
+            if config is None or not config.enable_pthread or int(pthr_delay) < 0:
+                raise ValueError(
+                    "VLLM_NIXL_PTHR_DELAY_US needs NIXL's progress thread and a "
+                    "delay >= 0"
+                )
+            self.nixl_wrapper = _agent_with_pthr_delay(
+                nixl_wrapper_cls, int(pthr_delay), str(uuid.uuid4()), config
+            )
+            logger.info("NIXL progress thread delay %s us", pthr_delay)
+        else:
+            self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
         # Map of engine_id -> {(pp_rank, tp_rank): agent_name, ...}.
         # non-PP remote uses pp_rank 0, i.e. (0, tp_rank).
         self._remote_agents: dict[EngineId, dict[tuple[int, int], str]] = defaultdict(
