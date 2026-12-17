@@ -108,6 +108,17 @@ previous step's per position, times this step's tokens over its tokens),
   sends it with the dispatches and every rank uses what the FFN ranks return
   from its next step on.
 
+``FIX=1`` (Plan 22, measured on a small host): the Attention host spends time
+on the KV it receives, about ``RECV_MS_PER_MB`` (default 1.0) per MB, so a
+step that receives ``K`` takes ``ratio x layers x max(t_attn + c x K / layers,
+t_ffn, t_dispatch, t_combine)``; the free room is the KV that leaves it at
+``T_rest`` (none when Attention decides the step), and the stretch rules take
+at most the KV that keeps it within the target. The ratio is the measured
+step over the step computed with the KV it posted, the Attention samples of
+the fit come only from stages without KV in flight, and the target is ``T_P``
+less the median time between steps (TPOT is the time from a token to the
+next).
+
 ``STRETCH=0`` puts ``T_rest`` in the place of ``T_P``; ``LATE=back`` takes the
 requests that cannot make their deadline any more out of ``K_need`` and puts
 them last; ``B_FIXED=1`` keeps ``B`` at ``GBPS``. With
@@ -307,6 +318,8 @@ class PacerConfig:
         thread_switch_us: float = 100.0,
         ahead: bool = False,
         end_wait: bool = False,
+        fix: bool = False,
+        recv_ms_per_mb: float = 1.0,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -354,6 +367,10 @@ class PacerConfig:
             )
         if thread and thread_switch_us <= 0:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_THREAD_SWITCH_US must be > 0")
+        if fix and policy != "two_slo":
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_FIX=1 needs the two_slo policy")
+        if recv_ms_per_mb < 0:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_RECV_MS_PER_MB must be >= 0")
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
@@ -393,6 +410,9 @@ class PacerConfig:
         self.thread_switch_s = thread_switch_us * 1e-6
         self.ahead = ahead
         self.end_wait = end_wait
+        self.fix = fix
+        # FIX: Attention host time per received byte (s/B).
+        self.recv_s_per_byte = recv_ms_per_mb * 1e-9
 
     @property
     def paced_in_gaps(self) -> bool:
@@ -444,6 +464,8 @@ class PacerConfig:
             thread_switch_us=_env_float(prefix + "THREAD_SWITCH_US", 100.0),
             ahead=os.environ.get(prefix + "AHEAD", "0") != "0",
             end_wait=os.environ.get(prefix + "END_WAIT", "0") != "0",
+            fix=os.environ.get(prefix + "FIX", "0") != "0",
+            recv_ms_per_mb=_env_float(prefix + "RECV_MS_PER_MB", 1.0),
         )
 
 
@@ -623,6 +645,11 @@ class TwoSloDecision:
     end_first_wait: float = -1.0
     end_first_gap: float = -1.0
     end_last_gap: float = -1.0
+    # FIX: the KV the step takes without making T_rest longer, the most it
+    # takes within the step target, and the time between steps (median).
+    fix_free: int = 0
+    fix_cap: int = 0
+    fix_between: float = 0.0
 
 
 def _locked(method: Callable) -> Callable:
@@ -799,6 +826,11 @@ class PullPacer:
         )
         self._experts = (0, 0, 0)
         self._ratios2: deque[float] = deque(maxlen=config.ratio_window)
+        # FIX: the KV the step that ended posted and its computed terms
+        # (L x m x t_attn, L x the largest other term, D), for its ratio.
+        self._fix = self._two and config.fix
+        self._fix_prev_posted = 0
+        self._fix_prev: tuple[float, float, float] | None = None
         self._two_calc_prev: float | None = None
         self._last_adjusted: float | None = None
         self._two_step = config.tpot_s
@@ -1009,9 +1041,27 @@ class PullPacer:
                 self.decision2.last_step = last
                 # The KV taken past the room made the step longer.
                 adjusted = max(last - self._step_extra_posted / self.rate, 1e-6)
-                self._last_adjusted = adjusted
-                if self._two_calc_prev:
-                    self._ratios2.append(adjusted / self._two_calc_prev)
+                if not self._fix:
+                    self._last_adjusted = adjusted
+                    if self._two_calc_prev:
+                        self._ratios2.append(adjusted / self._two_calc_prev)
+                else:
+                    # FIX: the step (its start to its end, the time between
+                    # steps apart) computed with the KV it posted (the
+                    # Attention host's time for it in the Attention term).
+                    if self._last_end is not None:
+                        last = self._last_end - self._last_begin
+                    posted = self._fix_prev_posted
+                    c = self.cfg.recv_s_per_byte
+                    self._last_adjusted = max(last - c * posted, 1e-6)
+                    if self._fix_prev is not None:
+                        attn, other, d_prev = self._fix_prev
+                        den = max(
+                            attn + c * posted, other, (d_prev + posted) / self.rate
+                        )
+                        if den > 0:
+                            self._ratios2.append(last / den)
+        self._fix_prev = None
         self._two_calc_prev = None
         if self._two:
             self._mb_tokens = mb_tokens
@@ -1121,9 +1171,17 @@ class PullPacer:
             t_rest = calc * ratio
         if calc > 0:
             self._two_calc_prev = max(calc, d_now / b)
+            if self._fix:
+                layers = max(self._layers, 1)
+                self._fix_prev = (layers * terms[0], layers * max(terms[1:]), d_now)
+        # FIX: T_rest is the step alone; a token waits for it and the time
+        # between steps.
+        between = 0.0
+        if self._fix and self._betweens:
+            between = _quantile(self._betweens, 0.5)
         # K_need: requests in deadline order, the most that the KV up to a
         # deadline needs per step left before it.
-        step = max(cfg.tpot_s if t_rest is None else t_rest, d_now / b)
+        step = max(cfg.tpot_s if t_rest is None else t_rest + between, d_now / b)
         left_bytes: dict[str, int] = {}
         for read in self._reads:
             rid = read.request_id
@@ -1144,10 +1202,19 @@ class PullPacer:
         waiting = sum(left_bytes.values())
         # The rule, K and what the step takes past its room.
         tpot = cfg.tpot_s
+        if self._fix and self._betweens:
+            # FIX: TPOT is the time from a token to the next, the step and
+            # the time between steps.
+            d.fix_between = between
+            tpot = max(tpot - between, 0.5 * tpot)
         bound = tpot if cfg.stretch or t_rest is None else t_rest
         # cap: the most the step's pieces take (the room for rule 1 and 0).
         rule, k, extra, cap = 0, 0.0, 0.0, float("inf")
-        if t_rest is not None:
+        if t_rest is not None and self._fix:
+            rule, k, extra, cap, t_plan = self._fix_rules(
+                d, t_rest, calc, terms, d_now, d_min, need, waiting, tpot, bound
+            )
+        elif t_rest is not None:
             room = max(t_rest * b - d_now, 0.0)
             cap = room
             if t_rest > tpot:
@@ -1165,7 +1232,10 @@ class PullPacer:
         want = position
         if rule and sizes is not None and t_rest is not None:
             want = self._two_want(sizes, need, position, lowest, bound * b, t_rest * b)
-        t_plan = max(t_rest, (d_now + k) / b) if t_rest is not None else 0.0
+        if t_rest is None:
+            t_plan = 0.0
+        elif not self._fix:
+            t_plan = max(t_rest, (d_now + k) / b)
         d.rule, d.t_rest, d.t_calc, d.t_plan = rule, t_rest or 0.0, calc, t_plan
         d.d, d.d_min, d.b = int(d_now), int(d_min), b
         d.need, d.k, d.waiting = int(need), int(k), waiting
@@ -1201,6 +1271,63 @@ class PullPacer:
                     [r for r in self._reads if r.request_id not in late]
                     + [r for r in self._reads if r.request_id in late]
                 )
+
+    def _fix_rules(
+        self,
+        d: TwoSloDecision,
+        t_rest: float,
+        calc: float,
+        terms: tuple[float, ...],
+        d_now: float,
+        d_min: float,
+        need: float,
+        waiting: float,
+        tpot: float,
+        bound: float,
+    ) -> tuple[int, float, float, float, float]:
+        """two_slo with FIX: the rules with the Attention host's time for the
+        KV it receives. A step that receives ``K`` takes ``ratio x layers x
+        max(t_attn + c x K / layers, t_ffn, t_dispatch, t_combine)`` (``c``:
+        ``RECV_MS_PER_MB``) and at least ``(D + K) / B`` on the link. Returns
+        the rule, ``K``, what it takes past the free room, the cap and the
+        planned step time."""
+        b = self.rate
+        c = self.cfg.recv_s_per_byte
+        layers = max(self._layers, 1)
+        # The ratio in use (before enough ratios: the measured step / calc).
+        r = t_rest / calc if calc > 0 else 1.0
+        attn = layers * terms[0]
+        other = layers * max(terms[1:]) if len(terms) > 1 else 0.0
+
+        def cpu_cap(t: float) -> float:
+            # The most KV with ratio x max(attn + c K, other) <= t.
+            if calc <= 0 or c <= 0:
+                return float("inf")
+            return max((t / r - attn) / c, 0.0)
+
+        def k_cap(t: float) -> float:
+            return max(min(t * b - d_now, cpu_cap(t)), 0.0)
+
+        room = max(t_rest * b - d_now, 0.0)
+        free = min(room, cpu_cap(t_rest))
+        rule, extra, cap = 0, 0.0, free
+        if t_rest > tpot:
+            k = min(free, waiting)
+        elif d_now + need <= t_rest * b and need <= free:
+            rule, k = 1, min(free, waiting)
+        else:
+            top = k_cap(bound)
+            if need <= top:
+                rule, k = 2, need
+            else:
+                fits = d_min + need <= bound * b and need <= cpu_cap(bound)
+                rule, k = (3 if fits else 4), top
+            extra = max(k - free, 0.0)
+            cap = k
+        d.fix_free = int(min(free, 2**62))
+        d.fix_cap = int(min(k_cap(bound), 2**62))
+        t_cpu = r * max(attn + c * k, other) if calc > 0 else t_rest
+        return rule, k, extra, cap, max(t_cpu, t_rest, (d_now + k) / b)
 
     def _two_want(
         self,
@@ -1296,6 +1423,7 @@ class PullPacer:
         d = self.decision2
         d.end_combine = int(self._step_combine)
         d.end_kv = self._step_posted
+        self._fix_prev_posted = self._step_posted
         d.end_extra = int(self._step_extra_posted)
         d.end_room = int(self._step_room)
         t0 = self._step_t0 or 0.0
@@ -1416,6 +1544,7 @@ class PullPacer:
                 self._fit_attn is not None
                 and self._mb_real
                 and self._gap_i <= self._gaps_per_step - len(self._mb_real)
+                and not (self._fix and (self._step_posted or self._fly))
             ):
                 # After a micro-batch's partial sums: its Attention of the
                 # next MoE layer (none after those of the last layer).

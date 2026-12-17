@@ -139,6 +139,9 @@ logger = init_logger(__name__)
 #            pieces AHEAD posted in the step
 #   kind 45 (FILL): a = alpha samples taken so far, b = 1 when B is measured
 #            (0: GBPS), c = B samples taken in the step
+#   kind 46 (FIX, at the step's start): a = the KV the step takes without
+#            making T_rest longer, b = the most it takes within the step
+#            target, c = the time between steps in use (us, median)
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 
 
@@ -431,6 +434,14 @@ class NixlBaseConnectorWorker:
         num_threads = vllm_config.kv_transfer_config.get_from_extra_config(
             "num_threads", 4
         )
+        # Plan 22: VLLM_NIXL_KV_PULL_PACE_NIXL_THREADS replaces it (to try
+        # fewer UCX threads next to the model thread on a small host).
+        threads_env = os.environ.get("VLLM_NIXL_KV_PULL_PACE_NIXL_THREADS", "")
+        if threads_env:
+            num_threads = int(threads_env)
+            logger.info(
+                "NIXL num_threads=%d (VLLM_NIXL_KV_PULL_PACE_NIXL_THREADS)", num_threads
+            )
         if nixl_agent_config is None:
             config = None
         else:

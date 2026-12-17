@@ -131,8 +131,8 @@ def _model_bytes(
     return attn_layer, expert, kv_token
 
 
-def _note_two_slo(log: Any, d: pull_pacer.TwoSloDecision) -> None:
-    """two_slo: a step's decision as kinds 30 to 39."""
+def _note_two_slo(log: Any, d: pull_pacer.TwoSloDecision, fix: bool = False) -> None:
+    """two_slo: a step's decision as kinds 30 to 39 (and 46 with FIX)."""
     t_attn, t_ffn, t_dispatch, t_combine = (int(v * 1e9) for v in d.terms)
     a_0, a_tok, a_ctx = d.coef_attn
     f_0, f_exp, f_tok = d.coef_ffn
@@ -146,6 +146,8 @@ def _note_two_slo(log: Any, d: pull_pacer.TwoSloDecision) -> None:
     log.note(37, t_combine, int(d.round * 1e9), int(d.ratio * 1e6))
     log.note(38, int(a_0 * 1e9), int(a_tok * 1e12), int(a_ctx * 1e12))
     log.note(39, int(f_0 * 1e9), int(f_exp * 1e9), int(f_tok * 1e12))
+    if fix:
+        log.note(46, d.fix_free, d.fix_cap, int(d.fix_between * 1e6))
 
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
@@ -201,7 +203,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "Paced KV pull two_slo: start a=%s us f=%s us (mem=%.0f GB/s) "
                     "fit=%s fit_window=%d ratio_window=%d stretch=%s late=%s "
                     "b_fixed=%s skip=%s fill=%s thread=%s switch_us=%g ahead=%s "
-                    "end_wait=%s",
+                    "end_wait=%s fix=%s recv_ms_per_mb=%g",
                     ",".join(f"{v * 1e6:g}" for v in attn),
                     ",".join(f"{v * 1e6:g}" for v in ffn),
                     pace.mem_rate / 1e9,
@@ -217,6 +219,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     sys.getswitchinterval() * 1e6,
                     pace.ahead,
                     pace.end_wait,
+                    pace.fix,
+                    pace.recv_s_per_byte * 1e9,
                 )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
@@ -417,7 +421,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 metadata.step_tokens, mb_tokens, metadata.step_context
             )
             if self._pacer.cfg.policy == "two_slo" and (log := kv_readlog()):
-                _note_two_slo(log, self._pacer.decision2)
+                _note_two_slo(log, self._pacer.decision2, self._pacer.cfg.fix)
 
     def _is_turn2_read_expired(self, meta: ReqMeta) -> bool:
         """Whether D's cached blocks for this turn-2 readback have (nearly) expired."""
