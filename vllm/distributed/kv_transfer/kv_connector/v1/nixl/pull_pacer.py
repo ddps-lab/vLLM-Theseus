@@ -335,6 +335,7 @@ class PacerConfig:
         cost: bool = False,
         cost_post_us: float = 250.0,
         cost_rx_ms_per_mb: float = 0.6,
+        post_every: int = 1,
         postlog: bool = False,
         gap_after: str = "",
         switch_us: float = 0.0,
@@ -396,6 +397,8 @@ class PacerConfig:
             )
         if cost_post_us < 0 or cost_rx_ms_per_mb < 0:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_* must be >= 0")
+        if post_every < 1 or (post_every > 1 and not fill):
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_POST_EVERY > 1 needs FILL=1")
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
@@ -443,6 +446,10 @@ class PacerConfig:
         self.cost = cost
         self.cost_post_s = cost_post_us * 1e-6
         self.cost_rx_s_per_byte = cost_rx_ms_per_mb * 1e-9
+        # POST_EVERY: FILL posts at every that many receives of a step (and
+        # at its last) the windows up to the next such receive, in fewer and
+        # larger pieces (1: at every receive its window).
+        self.post_every = post_every
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
@@ -512,6 +519,7 @@ class PacerConfig:
             cost=os.environ.get(prefix + "COST", "0") != "0",
             cost_post_us=_env_float(prefix + "COST_POST_US", 250.0),
             cost_rx_ms_per_mb=_env_float(prefix + "COST_RX_MS_PER_MB", 0.6),
+            post_every=int(_env_float(prefix + "POST_EVERY", 1)),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
             gap_after=os.environ.get(prefix + "GAP_AFTER", "").replace("0", ""),
             switch_us=_env_float(prefix + "SWITCH_US", 0.0),
@@ -2131,13 +2139,24 @@ class PullPacer:
         # the link with the KV).
         self._chain_t = None
         self._scan(now)
+        cfg = self.cfg
+        every = cfg.post_every
+        if every > 1 and not last and self._gaps_per_step and (self._gap_i - 1) % every:
+            # POST_EVERY: the window posted at an earlier receive covers this
+            # one; its estimate still bounds what the next receive measures.
+            times = self._intervals.get(self._gap_i)
+            if times is not None and len(times) >= 2:
+                self._window_est = _quantile(times, 0.5)
+            return
         if self._flying:
             # A piece other than the one posted ahead should have been in.
             ahead = self._pre_handle
             if any(h is not ahead for h in self._flying):
                 self.late += 1
-        cfg = self.cfg
         b = self.rate
+        if every > 1 and not last and self._gaps_per_step:
+            self._fill_span(now, every)
+            return
         if last:
             window = _low(self._boundaries)
             room = 0.0
@@ -2179,6 +2198,34 @@ class PullPacer:
             self._post_ahead()
             if self._pre_bytes:
                 self.step_ahead += 1
+
+    def _fill_span(self, now: float, every: int) -> None:
+        """FILL with POST_EVERY: the windows from this receive up to the
+        next one that posts (``every`` receives on, the step's last at most)
+        as one window, posted without splitting its end."""
+        cfg = self.cfg
+        b = self.rate
+        left = max(self._gaps_per_step - self._gap_i, 1)
+        span = min(every, left)
+        self._quota = max(self.waiting_bytes * span / left, 64 * 1024)
+        medians = []
+        for j in range(self._gap_i, self._gap_i + span):
+            times = self._intervals.get(j)
+            if times is None or len(times) < 2:
+                break
+            medians.append(_quantile(times, 0.5))
+        room = 0.0
+        idle = None
+        if len(medians) == span:
+            self._window_est = medians[0]
+            idle = sum(medians) - span * self._inbound / b
+            room = idle - cfg.margin_s
+        elif (own := _low(self._own)) is not None:
+            wait = _low(self._waits) or 0.0
+            room = span * (own + cfg.wait_share * wait - self._inbound / b)
+            room -= cfg.margin_s
+        receives = -(-left // span) + 1
+        self._fill_window(now, room, receives, idle=idle)
 
     def _fill_window(
         self,
@@ -2247,6 +2294,7 @@ class PullPacer:
             and not self._pre_bytes
             and now + alpha + _POLL_EVERY_S >= due
             and now >= self._fill_until
+            and self._posts_next()
         ):
             self._post_ahead()
             return
@@ -2258,6 +2306,15 @@ class PullPacer:
                 return
             self._take(self.cfg.small_bytes)
             self._flying_small = True
+
+    def _posts_next(self) -> bool:
+        """FILL: whether the next receive opens a window (with POST_EVERY,
+        every that many receives of a step and its last)."""
+        every = self.cfg.post_every
+        if every <= 1 or not self._gaps_per_step:
+            return True
+        nxt = self._gap_i + 1
+        return nxt >= self._gaps_per_step or (nxt - 1) % every == 0
 
     def _fill_post(self, now: float, tail_s: float = 0.0, halves: bool = False) -> int:
         """FILL: post what still fits before the window ends (``tail_s``: its
