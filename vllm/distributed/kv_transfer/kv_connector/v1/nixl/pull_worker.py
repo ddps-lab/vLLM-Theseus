@@ -12,6 +12,7 @@ import numpy as np
 from vllm.distributed.device_communicators import link_pacer
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_pacer
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    _KV_HASHLOG_PATH,
     NixlBaseConnectorWorker,
     kv_readlog,
 )
@@ -368,6 +369,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
         """
+        if metadata.kvhash_send:
+            self._kvhash_send.update(metadata.kvhash_send)
         for req_id, meta in metadata.reqs_to_recv.items():
             meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
                 meta.local_block_ids, self._physical_blocks_per_logical_kv_block
@@ -676,6 +679,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         local_block_ids, remote_block_ids = self._apply_prefix_caching(
             local_block_ids, remote_block_ids, remote_physical_per_logical
         )
+        if _KV_HASHLOG_PATH:
+            pairs = self._kvhash_recv.setdefault(request_id, (remote_request_id, []))[1]
+            for local_group, remote_group in zip(local_block_ids, remote_block_ids):
+                pairs.extend(zip(local_group, remote_group))
 
         # NOTE (nicolo) With homogeneous TP, each TP worker loads KV from
         # corresponding rank. With heterogeneous TP, fixing D>P, the D tp

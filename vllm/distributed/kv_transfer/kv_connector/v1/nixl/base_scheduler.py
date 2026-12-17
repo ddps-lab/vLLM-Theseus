@@ -114,6 +114,8 @@ class NixlBaseConnectorScheduler:
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
         self._reqs_in_batch: set[ReqId] = set()
+        # VLLM_NIXL_KV_HASHLOG (producer): the blocks of the requests to send.
+        self._kvhash_send: dict[ReqId, list[int]] = {}
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
         self._reqs_not_processed: set[ReqId] = set()
@@ -424,6 +426,9 @@ class NixlBaseConnectorScheduler:
             self._build_save_meta(meta, scheduler_output)
 
         meta.reqs_to_send = self._reqs_need_send
+        if self._kvhash_send:
+            meta.kvhash_send = self._kvhash_send
+            self._kvhash_send = {}
         meta.reqs_in_batch = self._reqs_in_batch
         meta.reqs_not_processed = self._reqs_not_processed
         # [theseus plan22] For the paced pull: the step's tokens.

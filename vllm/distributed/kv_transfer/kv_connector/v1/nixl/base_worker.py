@@ -181,6 +181,61 @@ class _KvReadLog:
 
 _kv_readlog: _KvReadLog | None = None
 
+# VLLM_NIXL_KV_HASHLOG=<path prefix> (a check, unset: nothing changes): the md5
+# of every KV block a request moves, on both sides, at the step's end once the
+# transfer is over, appended to <prefix>.<pid>.txt as lines
+# "<side> <producer request id> <producer block id> <md5>": side P when the
+# consumer has read the request's blocks (before they are freed), side D when
+# this rank has read them (the bytes of its local block). A READ copies whole
+# blocks, so the two sides' lines of one block must be the same whatever the
+# batches were.
+_KV_HASHLOG_PATH = os.environ.get("VLLM_NIXL_KV_HASHLOG", "")
+
+
+class _KvHashLog:
+    def __init__(self, prefix: str) -> None:
+        self._file = open(f"{prefix}.{os.getpid()}.txt", "a", buffering=1)  # noqa: SIM115
+
+    def blocks(
+        self,
+        side: str,
+        request_id: str,
+        regions: list[torch.Tensor],
+        pairs: list[tuple[int, int]],
+    ) -> None:
+        """``pairs``: (block of these regions, producer block id) to log."""
+        if not pairs or not regions:
+            return
+        import hashlib
+
+        local = torch.tensor([p[0] for p in pairs], dtype=torch.long)
+        per_region = [
+            region.index_select(0, local.to(region.device))
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(len(pairs), -1)
+            .cpu()
+            .numpy()
+            for region in regions
+        ]
+        for k, (_, producer_block) in enumerate(pairs):
+            digest = hashlib.md5()
+            for data in per_region:
+                digest.update(data[k].tobytes())
+            self._file.write(
+                f"{side} {request_id} {producer_block} {digest.hexdigest()}\n"
+            )
+
+
+_kv_hashlog: _KvHashLog | None = None
+
+
+def kv_hashlog() -> _KvHashLog | None:
+    global _kv_hashlog
+    if _KV_HASHLOG_PATH and _kv_hashlog is None:
+        _kv_hashlog = _KvHashLog(_KV_HASHLOG_PATH)
+    return _kv_hashlog
+
 
 def kv_readlog() -> _KvReadLog | None:
     global _kv_readlog
@@ -596,6 +651,12 @@ class NixlBaseConnectorWorker:
         self._recving_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         # Track the expiration time of requests that are waiting to be sent.
         self._reqs_to_send: dict[ReqId, float] = {}
+        # VLLM_NIXL_KV_HASHLOG: the registered KV regions (first dim: blocks),
+        # per request to send its blocks, per request read its (local block,
+        # producer block) pairs and the producer's request id.
+        self._kvhash_regions: list[torch.Tensor] = []
+        self._kvhash_send: dict[ReqId, list[int]] = {}
+        self._kvhash_recv: dict[ReqId, tuple[str, list[tuple[int, int]]]] = {}
         # Set of requests that have been part of a batch, regardless of status.
         self._reqs_to_process: set[ReqId] = set()
 
@@ -1292,6 +1353,8 @@ class NixlBaseConnectorWorker:
                     "Registering layer %s with cache shape: %s", layer_name, cache.shape
                 )
                 seen_base_addresses.append(base_addr)
+                if _KV_HASHLOG_PATH:
+                    self._kvhash_regions.append(cache)
                 # Only record non-Mamba page sizes.
                 if isinstance(layer_spec, MambaSpec):
                     self.block_len_per_layer.append(
@@ -2181,6 +2244,9 @@ class NixlBaseConnectorWorker:
             except queue.Empty:
                 break
 
+        if (log := kv_hashlog()) is not None:
+            self._kvhash_done(log, done_sending, done_recving - failed_recv_reqs)
+
         # Add failed requests to done_recving for scheduler tracking
         # (blocks are already marked invalid, scheduler will handle recompute)
         done_recving.update(failed_recv_reqs)
@@ -2371,6 +2437,22 @@ class NixlBaseConnectorWorker:
         """Whether another thread calls the NIXL agent too (it then
         synchronizes its calls)."""
         return False
+
+    def _kvhash_done(
+        self, log: _KvHashLog, done_sending: set[str], done_recving: set[str]
+    ) -> None:
+        """VLLM_NIXL_KV_HASHLOG: log the blocks of the requests whose transfer
+        is over (only when a logical block is one kernel block)."""
+        if self._physical_blocks_per_logical_kv_block != 1:
+            return
+        for req_id in done_sending:
+            blocks = self._kvhash_send.pop(req_id, None)
+            if blocks:
+                log.blocks("P", req_id, self._kvhash_regions, [(b, b) for b in blocks])
+        for req_id in done_recving:
+            recv = self._kvhash_recv.pop(req_id, None)
+            if recv:
+                log.blocks("D", recv[0], self._kvhash_regions, recv[1])
 
     def _kv_step_end(self) -> None:
         """Called once per step, before the finished transfers are collected."""
