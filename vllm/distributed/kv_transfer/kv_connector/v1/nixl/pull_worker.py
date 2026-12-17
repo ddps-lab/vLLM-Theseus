@@ -132,8 +132,11 @@ def _model_bytes(
     return attn_layer, expert, kv_token
 
 
-def _note_two_slo(log: Any, d: pull_pacer.TwoSloDecision, fix: bool = False) -> None:
-    """two_slo: a step's decision as kinds 30 to 39 (and 46 with FIX)."""
+def _note_two_slo(
+    log: Any, d: pull_pacer.TwoSloDecision, fix: bool = False, cost: bool = False
+) -> None:
+    """two_slo: a step's decision as kinds 30 to 39 (and 46 with FIX, 55 with
+    COST)."""
     t_attn, t_ffn, t_dispatch, t_combine = (int(v * 1e9) for v in d.terms)
     a_0, a_tok, a_ctx = d.coef_attn
     f_0, f_exp, f_tok = d.coef_ffn
@@ -147,8 +150,13 @@ def _note_two_slo(log: Any, d: pull_pacer.TwoSloDecision, fix: bool = False) -> 
     log.note(37, t_combine, int(d.round * 1e9), int(d.ratio * 1e6))
     log.note(38, int(a_0 * 1e9), int(a_tok * 1e12), int(a_ctx * 1e12))
     log.note(39, int(f_0 * 1e9), int(f_exp * 1e9), int(f_tok * 1e12))
-    if fix:
+    if fix or cost:
         log.note(46, d.fix_free, d.fix_cap, int(d.fix_between * 1e6))
+    if cost:
+        # c_post (ns), c_rx (ps per byte), correlation x 1e6 (+ 1e7: merged).
+        c_post, c_rx, corr, merged = d.cost
+        mark = int(corr * 1e6) + (10_000_000 if merged else 0)
+        log.note(55, int(c_post * 1e9), int(c_rx * 1e12), mark)
 
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
@@ -446,7 +454,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 metadata.step_tokens, mb_tokens, metadata.step_context
             )
             if self._pacer.cfg.policy == "two_slo" and (log := kv_readlog()):
-                _note_two_slo(log, self._pacer.decision2, self._pacer.cfg.fix)
+                cfg = self._pacer.cfg
+                _note_two_slo(log, self._pacer.decision2, cfg.fix, cfg.cost)
 
     def _is_turn2_read_expired(self, meta: ReqMeta) -> bool:
         """Whether D's cached blocks for this turn-2 readback have (nearly) expired."""

@@ -332,6 +332,9 @@ class PacerConfig:
         end_wait: bool = False,
         fix: bool = False,
         recv_ms_per_mb: float = 1.0,
+        cost: bool = False,
+        cost_post_us: float = 250.0,
+        cost_rx_ms_per_mb: float = 0.6,
         postlog: bool = False,
         gap_after: str = "",
         switch_us: float = 0.0,
@@ -386,6 +389,13 @@ class PacerConfig:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_FIX=1 needs the two_slo policy")
         if recv_ms_per_mb < 0:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_RECV_MS_PER_MB must be >= 0")
+        if cost and (policy != "two_slo" or not fill or fix):
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_COST=1 needs the two_slo policy and FILL=1, "
+                "and not FIX=1"
+            )
+        if cost_post_us < 0 or cost_rx_ms_per_mb < 0:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_* must be >= 0")
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
@@ -428,6 +438,11 @@ class PacerConfig:
         self.fix = fix
         # FIX: Attention host time per received byte (s/B).
         self.recv_s_per_byte = recv_ms_per_mb * 1e-9
+        # COST: the Attention host's time for a post and per received byte
+        # in the stage (start values; fitted while running).
+        self.cost = cost
+        self.cost_post_s = cost_post_us * 1e-6
+        self.cost_rx_s_per_byte = cost_rx_ms_per_mb * 1e-9
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
@@ -494,6 +509,9 @@ class PacerConfig:
             end_wait=os.environ.get(prefix + "END_WAIT", "0") != "0",
             fix=os.environ.get(prefix + "FIX", "0") != "0",
             recv_ms_per_mb=_env_float(prefix + "RECV_MS_PER_MB", 1.0),
+            cost=os.environ.get(prefix + "COST", "0") != "0",
+            cost_post_us=_env_float(prefix + "COST_POST_US", 250.0),
+            cost_rx_ms_per_mb=_env_float(prefix + "COST_RX_MS_PER_MB", 0.6),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
             gap_after=os.environ.get(prefix + "GAP_AFTER", "").replace("0", ""),
             switch_us=_env_float(prefix + "SWITCH_US", 0.0),
@@ -530,11 +548,73 @@ _HOLD_POLL_S = 50e-6
 # move together when their correlation is above this.
 _FIT_SAMPLES_MIN = 8
 _FIT_SPREAD = 0.01
+# COST: the start values weigh as many stages; above this correlation of
+# the posts and the bytes of a stage, one cost per byte.
+_COST_PRIOR = 32.0
+_COST_MERGE = 0.9
 _FIT_TOGETHER = 0.999
 
 
 def _close(a: float, b: float) -> bool:
     return abs(a - b) <= _FIT_SPREAD * max(abs(a), abs(b))
+
+
+class _CostFit:
+    """two_slo with COST: an Attention stage's receive costs, ``y = d +
+    c_post n + c_rx x`` (``y``: the stage's time less the Attention model,
+    ``n``: the posts in it, ``x``: the KV bytes that came in during it), by
+    least squares over the last ``window`` stages, held toward the start
+    values by ``_COST_PRIOR`` stages' weight. When ``n`` and ``x`` move
+    together (correlation above ``_COST_MERGE``) the two cannot be told
+    apart: one cost per byte, a post counted as its bytes. Costs are at
+    least 0."""
+
+    def __init__(self, window: int, c_post: float, c_rx: float) -> None:
+        self.samples: deque[tuple[float, float, float]] = deque(maxlen=window)
+        self._start = (c_post, c_rx)
+        self.coef = (c_post, c_rx)
+        self.corr = 0.0
+        self.merged = False
+
+    def solve(self, post_bytes: float) -> tuple[float, float]:
+        """The costs (s per post, s per byte); ``post_bytes``: a post's
+        bytes, for one cost per byte."""
+        samples = self.samples
+        n = len(samples)
+        if n < _FIT_SAMPLES_MIN:
+            return self.coef
+        m_n = sum(s[0] for s in samples) / n
+        m_x = sum(s[1] for s in samples) / n
+        m_y = sum(s[2] for s in samples) / n
+        v_nn = v_xx = v_nx = v_ny = v_xy = 0.0
+        for s_n, s_x, s_y in samples:
+            d_n, d_x, d_y = s_n - m_n, s_x - m_x, s_y - m_y
+            v_nn += d_n * d_n
+            v_xx += d_x * d_x
+            v_nx += d_n * d_x
+            v_ny += d_n * d_y
+            v_xy += d_x * d_y
+        p_post, p_rx = self._start
+        k = _COST_PRIOR / n
+        self.corr = v_nx / (v_nn * v_xx) ** 0.5 if v_nn > 0 and v_xx > 0 else 1.0
+        if self.corr > _COST_MERGE or v_nn <= 0 or v_xx <= 0:
+            self.merged = True
+            p = p_rx + p_post / max(post_bytes, 1.0)
+            c = (v_xy + k * v_xx * p) / ((1 + k) * v_xx) if v_xx > 0 else p
+            self.coef = (0.0, max(c, 0.0))
+            return self.coef
+        self.merged = False
+        a_nn, a_xx = (1 + k) * v_nn, (1 + k) * v_xx
+        b_n, b_x = v_ny + k * v_nn * p_post, v_xy + k * v_xx * p_rx
+        det = a_nn * a_xx - v_nx * v_nx
+        c_post = (b_n * a_xx - b_x * v_nx) / det
+        c_rx = (a_nn * b_x - v_nx * b_n) / det
+        if c_post < 0:
+            c_post, c_rx = 0.0, max(b_x / a_xx, 0.0)
+        elif c_rx < 0:
+            c_post, c_rx = max(b_n / a_nn, 0.0), 0.0
+        self.coef = (c_post, c_rx)
+        return self.coef
 
 
 class _Fit:
@@ -681,6 +761,9 @@ class TwoSloDecision:
     fix_free: int = 0
     fix_cap: int = 0
     fix_between: float = 0.0
+    # COST: the receive costs in use (s per post, s per byte), the
+    # correlation of the two inputs, and whether one cost per byte is used.
+    cost: tuple[float, float, float, bool] = (0.0, 0.0, 0.0, False)
 
 
 def _locked(method: Callable) -> Callable:
@@ -993,6 +1076,25 @@ class PullPacer:
         # notifications); the real tokens and context of each micro-batch.
         self._fit_attn = _Fit(config.fit_window) if self._two and config.fit else None
         self._fit_ffn = _Fit(config.fit_window) if self._two and config.fit else None
+        # COST: the receive costs of an Attention stage, fitted from its time
+        # (posts made in it, KV bytes that came in during it); the KV's
+        # arrival on the link (FILL's queue: start, end, bytes); the posts of
+        # the stage and of the step; the bytes of the last posts; the terms
+        # of the step that ended (L x m x t_attn, L x the largest other term,
+        # D / B) and its posts, for its ratio.
+        self._cost = self._two and config.cost
+        self._cost_fit = (
+            _CostFit(config.fit_window, config.cost_post_s, config.cost_rx_s_per_byte)
+            if self._cost
+            else None
+        )
+        self._cost_coef = (config.cost_post_s, config.cost_rx_s_per_byte)
+        self._arrivals: deque[tuple[float, float, int]] = deque()
+        self._stage_posts = 0
+        self._step_posts = 0
+        self._post_sizes: deque[int] = deque(maxlen=64)
+        self._cost_prev: tuple[float, float, float] | None = None
+        self._cost_prev_posts = 0
         self._mb_real: list[int] = []
         self._mb_context: list[float] = []
         # two_slo: the request router's UDP port for every decision (None: off).
@@ -1194,7 +1296,19 @@ class PullPacer:
                 self.decision2.last_step = last
                 # The KV taken past the room made the step longer.
                 adjusted = max(last - self._step_extra_posted / self.rate, 1e-6)
-                if not self._fix:
+                if self._cost:
+                    # COST: the step computed with the posts and the KV it
+                    # took (the Attention host's time for them).
+                    self._last_adjusted = adjusted
+                    if self._cost_prev is not None:
+                        attn, other, link = self._cost_prev
+                        c_post, c_rx = self._cost_coef
+                        recv = c_post * self._cost_prev_posts
+                        recv += c_rx * self._fix_prev_posted
+                        den = max(attn + recv, other, link)
+                        if den > 0:
+                            self._ratios2.append(adjusted / den)
+                elif not self._fix:
                     self._last_adjusted = adjusted
                     if self._two_calc_prev:
                         self._ratios2.append(adjusted / self._two_calc_prev)
@@ -1216,6 +1330,13 @@ class PullPacer:
                             self._ratios2.append(last / den)
         self._fix_prev = None
         self._two_calc_prev = None
+        if self._cost_fit is not None:
+            self._cost_prev = None
+            self._step_posts = 0
+            arrivals = self._arrivals
+            while arrivals and arrivals[0][1] <= now:
+                arrivals.popleft()
+            self._cost_coef = self._cost_fit.solve(self._post_bytes())
         if self._two:
             self._mb_tokens = mb_tokens
             self._step_context = context
@@ -1327,6 +1448,10 @@ class PullPacer:
             if self._fix:
                 layers = max(self._layers, 1)
                 self._fix_prev = (layers * terms[0], layers * max(terms[1:]), d_now)
+            if self._cost:
+                layers = max(self._layers, 1)
+                other = layers * max(terms[1:])
+                self._cost_prev = (layers * terms[0], other, d_now / b)
         # FIX: T_rest is the step alone; a token waits for it and the time
         # between steps.
         between = 0.0
@@ -1363,9 +1488,19 @@ class PullPacer:
         bound = tpot if cfg.stretch or t_rest is None else t_rest
         # cap: the most the step's pieces take (the room for rule 1 and 0).
         rule, k, extra, cap = 0, 0.0, 0.0, float("inf")
-        if t_rest is not None and self._fix:
+        if t_rest is not None and (self._fix or self._cost):
             rule, k, extra, cap, t_plan = self._fix_rules(
-                d, t_rest, calc, terms, d_now, d_min, need, waiting, tpot, bound
+                d,
+                t_rest,
+                calc,
+                terms,
+                d_now,
+                d_min,
+                need,
+                waiting,
+                tpot,
+                bound,
+                self._cost_per_byte() if self._cost else None,
             )
         elif t_rest is not None:
             room = max(t_rest * b - d_now, 0.0)
@@ -1387,7 +1522,7 @@ class PullPacer:
             want = self._two_want(sizes, need, position, lowest, bound * b, t_rest * b)
         if t_rest is None:
             t_plan = 0.0
-        elif not self._fix:
+        elif not (self._fix or self._cost):
             t_plan = max(t_rest, (d_now + k) / b)
         d.rule, d.t_rest, d.t_calc, d.t_plan = rule, t_rest or 0.0, calc, t_plan
         d.d, d.d_min, d.b = int(d_now), int(d_min), b
@@ -1401,6 +1536,9 @@ class PullPacer:
         d.tokens = -1 if tokens is None else tokens
         d.terms, d.round, d.ratio = terms, round_term, ratio
         d.coef_attn, d.coef_ffn = self.coef_attn, self.coef_ffn
+        if self._cost_fit is not None:
+            fit = self._cost_fit
+            d.cost = (*self._cost_coef, fit.corr, fit.merged)
         d.late = len(late)
         self._two_step = t_plan if rule else tpot
         # Only a rank that receives partial sums (an AFD Attention rank) and
@@ -1425,6 +1563,32 @@ class PullPacer:
                     + [r for r in self._reads if r.request_id in late]
                 )
 
+    def _post_bytes(self) -> float:
+        """COST: a post's bytes, the mean of the last posts (before any:
+        512 KiB)."""
+        sizes = self._post_sizes
+        return sum(sizes) / len(sizes) if sizes else 512.0 * 1024
+
+    def _cost_per_byte(self) -> float:
+        """COST: the Attention host's time per KV byte taken, with a post's
+        share (``c_rx + c_post / post bytes``)."""
+        c_post, c_rx = self._cost_coef
+        return c_rx + c_post / self._post_bytes()
+
+    def _arrived(self, t_0: float, t_1: float) -> float:
+        """COST: the KV bytes that came in during ``[t_0, t_1]`` (FILL's
+        queue, pro rata)."""
+        arrivals = self._arrivals
+        while arrivals and arrivals[0][1] <= t_0:
+            arrivals.popleft()
+        total = 0.0
+        for start, end, nbytes in arrivals:
+            if start >= t_1:
+                break
+            if end > start:
+                total += nbytes * (min(end, t_1) - max(start, t_0)) / (end - start)
+        return total
+
     def _fix_rules(
         self,
         d: TwoSloDecision,
@@ -1437,15 +1601,20 @@ class PullPacer:
         waiting: float,
         tpot: float,
         bound: float,
+        c: float | None = None,
     ) -> tuple[int, float, float, float, float]:
         """two_slo with FIX: the rules with the Attention host's time for the
         KV it receives. A step that receives ``K`` takes ``ratio x layers x
         max(t_attn + c x K / layers, t_ffn, t_dispatch, t_combine)`` (``c``:
-        ``RECV_MS_PER_MB``) and at least ``(D + K) / B`` on the link. Returns
-        the rule, ``K``, what it takes past the free room, the cap and the
-        planned step time."""
+        ``RECV_MS_PER_MB``, or with COST the fitted cost per byte) and at
+        least ``(D + K) / B`` on the link. Returns the rule, ``K``, what it
+        takes past the free room (with COST: past the link's room, which is
+        what FILL places outside the gaps and takes off the measured step),
+        the cap and the planned step time."""
         b = self.rate
-        c = self.cfg.recv_s_per_byte
+        link_extra = c is not None
+        if c is None:
+            c = self.cfg.recv_s_per_byte
         layers = max(self._layers, 1)
         # The ratio in use (before enough ratios: the measured step / calc).
         r = t_rest / calc if calc > 0 else 1.0
@@ -1475,7 +1644,7 @@ class PullPacer:
             else:
                 fits = d_min + need <= bound * b and need <= cpu_cap(bound)
                 rule, k = (3 if fits else 4), top
-            extra = max(k - free, 0.0)
+            extra = max(k - (room if link_extra else free), 0.0)
             cap = k
         d.fix_free = int(min(free, 2**62))
         d.fix_cap = int(min(k_cap(bound), 2**62))
@@ -1577,6 +1746,7 @@ class PullPacer:
         d.end_combine = int(self._step_combine)
         d.end_kv = self._step_posted
         self._fix_prev_posted = self._step_posted
+        self._cost_prev_posts = self._step_posts
         d.end_extra = int(self._step_extra_posted)
         d.end_room = int(self._step_room)
         t0 = self._step_t0 or 0.0
@@ -1683,6 +1853,7 @@ class PullPacer:
             self._window_est = None
         self._gap_t = now
         self._gap_i += 1
+        self._stage_posts = 0
         self._inbound = float(inbound_bytes)
         self._waiting = False
         self._quota = None
@@ -1757,7 +1928,26 @@ class PullPacer:
         if now is None:
             now = self._clock()
         if self._gap_t is not None:
-            self._own.append(now - self._gap_t)
+            own = now - self._gap_t
+            self._own.append(own)
+            if (
+                self._cost_fit is not None
+                and self._mb_real
+                and self._gap_i <= self._gaps_per_step - len(self._mb_real)
+            ):
+                # COST: the stage's time less the Attention model, against
+                # its posts and the KV that came in during it; the Attention
+                # sample below without them.
+                stage = (self._gap_i - 1) % len(self._mb_real)
+                tok, ctx = self._mb_real[stage], self._mb_context[stage]
+                a_0, a_tok, a_ctx = self.coef_attn
+                came = self._arrived(self._gap_t, now)
+                posts = self._stage_posts
+                self._cost_fit.samples.append(
+                    (float(posts), came, own - (a_0 + a_tok * tok + a_ctx * ctx))
+                )
+                c_post, c_rx = self._cost_coef
+                own -= c_post * posts + c_rx * came
             if (
                 self._fit_attn is not None
                 and self._mb_real
@@ -1768,7 +1958,7 @@ class PullPacer:
                 # next MoE layer (none after those of the last layer).
                 stage = (self._gap_i - 1) % len(self._mb_real)
                 self._fit_attn.samples.append(
-                    (self._mb_real[stage], self._mb_context[stage], self._own[-1])
+                    (self._mb_real[stage], self._mb_context[stage], own)
                 )
         self._wait_t = now
         if self._mark_wait is None and self._gap_i == 0:
@@ -2288,6 +2478,11 @@ class PullPacer:
                     self._fly[handle] = [now, nbytes, now, not self._flying]
                     start = max(self._q_end, now + self.alpha)
                     self._q_end = start + nbytes / self.rate
+                    if self._cost:
+                        self._arrivals.append((start, self._q_end, nbytes))
+                        self._stage_posts += 1
+                        self._step_posts += 1
+                        self._post_sizes.append(nbytes)
                 self._flying.append(handle)
             self.pieces += 1
             self.posted_bytes += nbytes
