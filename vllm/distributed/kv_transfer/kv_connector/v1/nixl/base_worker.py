@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Base worker-side logic for the NIXL connector."""
 
+import atexit
 import itertools
 import logging
 import os
@@ -152,6 +153,8 @@ logger = init_logger(__name__)
 #   kind 52 (GAP_AFTER, at the step's end): the delay from a receive to its
 #            handling (ns): median, 90th percentile, count
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
+_KV_READLOG_RECORD = struct.Struct("<qqqqqq")
+_KV_READLOG_FLUSH_BYTES = 1 << 16
 
 
 class _KvReadLog:
@@ -160,6 +163,12 @@ class _KvReadLog:
         self._fd = os.open(f"{prefix}.{os.getpid()}.bin", flags, 0o644)
         self._numbers: dict[int, int] = {}
         self._next = 0
+        # Records are kept in memory and written once per step, after the
+        # forward (get_finished), or when 64 KiB are waiting: a write per
+        # record cost the model threads a system call on the hot path.
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+        atexit.register(self.flush)
 
     def posted(self, handle: int, descs: int, post_ns: int, pp_rank: int) -> None:
         number = self._numbers[handle] = self._next
@@ -174,9 +183,19 @@ class _KvReadLog:
         self._write(kind, -1, a, b, c)
 
     def _write(self, kind: int, number: int, a: int, b: int, c: int) -> None:
-        os.write(
-            self._fd, struct.pack("<qqqqqq", kind, time.time_ns(), number, a, b, c)
-        )
+        record = _KV_READLOG_RECORD.pack(kind, time.time_ns(), number, a, b, c)
+        with self._lock:
+            self._buf += record
+            full = len(self._buf) >= _KV_READLOG_FLUSH_BYTES
+        if full:
+            self.flush()
+
+    def flush(self) -> None:
+        with self._lock:
+            buf, self._buf = self._buf, bytearray()
+        view = memoryview(buf)
+        while view:
+            view = view[os.write(self._fd, view) :]
 
 
 _kv_readlog: _KvReadLog | None = None
@@ -2269,6 +2288,8 @@ class NixlBaseConnectorWorker:
         self._kv_step_end()
         done_sending = self._get_new_notifs()
         done_recving = self._pop_done_transfers(self._recving_transfers)
+        if _kv_readlog is not None:
+            _kv_readlog.flush()
 
         # Drain queue of requests where handshake or transfer setup failed.
         failed_recv_reqs = set[ReqId]()
