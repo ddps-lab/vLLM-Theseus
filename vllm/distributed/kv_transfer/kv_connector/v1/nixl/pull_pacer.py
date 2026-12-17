@@ -603,7 +603,7 @@ class PullPacer:
         self._last_end: float | None = None
         self._betweens: deque[float] = deque(maxlen=64)
         self._step_combine = 0.0
-        self._step_extra_posted = 0
+        self._step_extra_posted: float = 0
         self._extra_plan_left = 0.0
         self._piece_room: float | None = None
         # two_slo: the step's first wait, first and last receive (clock).
@@ -850,6 +850,7 @@ class PullPacer:
     def _measured_step(self, now: float) -> tuple[float, float]:
         """The step that ended last, from its start to ``now``, less the time
         the engine was idle after it; and that idle time."""
+        assert self._last_begin is not None
         last = now - self._last_begin
         idle = 0.0
         if self._last_end is not None:
@@ -934,7 +935,7 @@ class PullPacer:
         waiting = sum(left_bytes.values())
         # The rule, K and what the step takes past its room.
         tpot = cfg.tpot_s
-        bound = tpot if cfg.stretch else t_rest
+        bound = tpot if cfg.stretch or t_rest is None else t_rest
         # cap: the most the step's pieces take (the room for rule 1 and 0).
         rule, k, extra, cap = 0, 0.0, 0.0, float("inf")
         if t_rest is not None:
@@ -953,7 +954,7 @@ class PullPacer:
                 extra = max(k - room, 0.0)
                 cap = k
         want = position
-        if rule and sizes is not None:
+        if rule and sizes is not None and t_rest is not None:
             want = self._two_want(sizes, need, position, lowest, bound * b, t_rest * b)
         t_plan = max(t_rest, (d_now + k) / b) if t_rest is not None else 0.0
         d.rule, d.t_rest, d.t_calc, d.t_plan = rule, t_rest or 0.0, calc, t_plan
@@ -1086,7 +1087,7 @@ class PullPacer:
         d = self.decision2
         d.end_combine = int(self._step_combine)
         d.end_kv = self._step_posted
-        d.end_extra = self._step_extra_posted
+        d.end_extra = int(self._step_extra_posted)
         d.end_room = int(self._step_room)
         t0 = self._step_t0 or 0.0
         d.end_first_wait, d.end_first_gap, d.end_last_gap = (
@@ -1323,8 +1324,8 @@ class PullPacer:
         elif self._acting:
             extra = self._extra_plan_left / receives_left
         else:
-            share = max(self._need - self._step_posted, 0.0) / receives_left
-            extra = share - room_bytes
+            owed = max(self._need - self._step_posted, 0.0) / receives_left
+            extra = owed - room_bytes
         self._piece_room = room_bytes
         if extra <= 0:
             return room_bytes

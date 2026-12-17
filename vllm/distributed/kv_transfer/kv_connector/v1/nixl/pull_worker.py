@@ -3,7 +3,7 @@
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -24,6 +24,8 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -99,7 +101,7 @@ def _model_bytes(
     KV bytes of a context token in a layer."""
     model_config = vllm_config.model_config
     config = model_config.hf_text_config
-    width = model_config.dtype.itemsize
+    width = cast("torch.dtype", model_config.dtype).itemsize
     tp = vllm_config.parallel_config.tensor_parallel_size
     spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
     kv_token = spec.page_size_bytes // spec.block_size
@@ -280,8 +282,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super()._handle_failed_transfer(req_id, handle)
 
     def shutdown(self):
-        if getattr(self, "_pacer", None) is not None:
-            self._pacer.clear()
+        pacer = getattr(self, "_pacer", None)
+        if pacer is not None:
+            pacer.clear()
             pull_pacer.set_active(None)
         super().shutdown()
 
@@ -631,7 +634,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
 
-        fixed = dict(
+        fixed: dict[str, Any] = dict(
             dst_engine_id=dst_engine_id,
             remote_rank=remote_rank,
             local_xfer_side_handle=local_xfer_side_handle,
