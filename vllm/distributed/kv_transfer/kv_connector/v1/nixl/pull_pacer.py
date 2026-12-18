@@ -137,12 +137,17 @@ host's time for the KV is one cost per byte posted, ``gamma``: the slope of a
 stage's time less the Attention model against the KV bytes posted in the
 stage, by least squares over the last ``COST_WINDOW`` (1024) stages, held
 toward the start value (``COST_RX_MS_PER_MB`` + ``COST_POST_US`` over a post's
-bytes) by ``_COST_PRIOR`` stages' weight, at least 0. The Attention model is
-fitted only from stages that posted no KV; the ratio is the measured step
-over ``max(layers x max(t_attn + gamma x K / layers, t_ffn, t_dispatch,
-t_combine), (D + K) / B)`` with the ``K`` the step posted, nothing taken off;
-the rules take ``K`` within ``TPOT_MARGIN x T_P`` (rule 0 when ``T_rest`` is
-beyond it).
+bytes) by ``_COST_PRIOR`` stages' weight, at least 0; while fewer than
+``COST_MIN_STAGES`` (64; 0: none) of the window's stages posted KV, ``gamma``
+keeps its value (the start value until then). The Attention model is fitted
+only from stages that posted no KV. The Attention host's time for ``K`` adds
+to the step once, outside the ratio: a step that takes ``K`` takes
+``max(r x layers x t_attn + gamma x K, r x layers x max(t_ffn, t_dispatch,
+t_combine), (D + K) / B)``, ``r`` the ratio; so the ratio is the most ``r``
+with that within the measured step, for the ``K`` the step posted (``min((last
+- gamma x K) / (layers x t_attn), last / max(layers x other, (D + K) / B))``),
+nothing taken off. The rules take ``K`` within ``TPOT_MARGIN x T_P`` (rule 0
+when ``T_rest`` is beyond it).
 
 ``LINK_MARGIN=<f_link>`` (0 < f_link <= 1, default 1; below 1 with ``two_slo``
 and ``COST=1`` or ``FIX=1``): the rules' link side counts ``f_link x B``, so a
@@ -393,7 +398,9 @@ class PacerConfig:
       FFN rank's port) at it instead of ``B`` (see the module docstring).
     * ``VLLM_NIXL_KV_PULL_PACE_COST_POSTED`` (0, with ``COST`` and
       ``B_FIXED``): 1 fits one cost per KV byte posted in a stage over the
-      last ``..._COST_WINDOW`` (1024) stages (see the module docstring).
+      last ``..._COST_WINDOW`` (1024) stages, kept while fewer than
+      ``..._COST_MIN_STAGES`` (64) of them posted KV, and adds it to the step
+      outside the ratio (see the module docstring).
     * ``VLLM_NIXL_KV_PULL_PACE_LINK_MARGIN`` (1.0; below 1 with ``two_slo``
       and ``COST`` or ``FIX``): the share ``f_link`` of ``B`` the rules'
       link side counts (see the module docstring).
@@ -439,6 +446,7 @@ class PacerConfig:
         cost_rx_ms_per_mb: float = 0.6,
         cost_posted: bool = False,
         cost_window: int = 1024,
+        cost_min_stages: int = 64,
         link_margin: float = 1.0,
         post_every: int = 1,
         postlog: bool = False,
@@ -516,6 +524,8 @@ class PacerConfig:
             )
         if cost_window < _FIT_SAMPLES_MIN:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_WINDOW must be >= 8")
+        if cost_min_stages < 0:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_MIN_STAGES must be >= 0")
         if not 0 < link_margin <= 1 or (
             link_margin != 1 and not (policy == "two_slo" and (cost or fix))
         ):
@@ -601,6 +611,8 @@ class PacerConfig:
         # this many stages.
         self.cost_posted = cost_posted
         self.cost_window = cost_window
+        # ... kept while fewer of the window's stages than this posted KV.
+        self.cost_min_stages = cost_min_stages
         # LINK_MARGIN: the share of B the rules' link side counts.
         self.link_margin = link_margin
         # POST_EVERY: FILL posts at every that many receives of a step (and
@@ -698,6 +710,7 @@ class PacerConfig:
             cost_rx_ms_per_mb=_env_float(prefix + "COST_RX_MS_PER_MB", 0.6),
             cost_posted=os.environ.get(prefix + "COST_POSTED", "0") != "0",
             cost_window=int(_env_float(prefix + "COST_WINDOW", 1024)),
+            cost_min_stages=int(_env_float(prefix + "COST_MIN_STAGES", 64)),
             link_margin=_env_float(prefix + "LINK_MARGIN", 1.0),
             post_every=int(_env_float(prefix + "POST_EVERY", 1)),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
@@ -827,17 +840,23 @@ class _CostSlope:
     the slope of ``y`` (a stage's time less the Attention model) against ``x``
     (the KV bytes posted in the stage) by least squares over the last
     ``window`` stages, held toward the start value (``c_rx + c_post / a
-    post's bytes``) by ``_COST_PRIOR`` stages' weight; at least 0. Running
-    sums, summed anew every ``window`` stages."""
+    post's bytes``) by ``_COST_PRIOR`` stages' weight; at least 0. While
+    fewer than ``min_stages`` of the samples posted KV (``x > 0``), the slope
+    keeps its value. Running sums, summed anew every ``window`` stages."""
 
     merged = True
 
-    def __init__(self, window: int, c_post: float, c_rx: float) -> None:
+    def __init__(
+        self, window: int, c_post: float, c_rx: float, min_stages: int = 0
+    ) -> None:
         self.samples: deque[tuple[float, float]] = deque()
         self._window = window
         self._start = (c_post, c_rx)
-        # The sums of x, y, x x, x y, y y over the samples.
+        self._min_stages = min_stages
+        # The sums of x, y, x x, x y, y y over the samples, and how many of
+        # them posted KV.
         self._sums = [0.0] * 5
+        self.kv_stages = 0
         self._added = 0
         self.coef = (0.0, c_rx + c_post / (512.0 * 1024))
         self.corr = 0.0
@@ -850,6 +869,7 @@ class _CostSlope:
         sums[2] += x * x
         sums[3] += x * y
         sums[4] += y * y
+        self.kv_stages += x > 0
         if len(samples) > self._window:
             o_x, o_y = samples.popleft()
             sums[0] -= o_x
@@ -857,6 +877,7 @@ class _CostSlope:
             sums[2] -= o_x * o_x
             sums[3] -= o_x * o_y
             sums[4] -= o_y * o_y
+            self.kv_stages -= o_x > 0
         self._added += 1
         if self._added >= self._window:
             self._added = 0
@@ -876,6 +897,8 @@ class _CostSlope:
         n = len(self.samples)
         if n < _FIT_SAMPLES_MIN:
             self.coef = (0.0, start)
+            return self.coef
+        if self.kv_stages < self._min_stages:
             return self.coef
         s_x, s_y, s_xx, s_xy, s_yy = self._sums
         v_xx = s_xx - s_x * s_x / n
@@ -1039,8 +1062,10 @@ class TwoSloDecision:
     # correlation of the two inputs, and whether one cost per byte is used.
     cost: tuple[float, float, float, bool] = (0.0, 0.0, 0.0, False)
     # COST_POSTED: the stages of the step before whose time went to the
-    # Attention fit (those that posted no KV).
+    # Attention fit (those that posted no KV), and the stages of the window
+    # that posted KV (below COST_MIN_STAGES the cost kept its value).
     cost_clean: int = 0
+    cost_kv_stages: int = 0
     # TIME_LOWER: the position the bytes wanted, the one T_rest(p) wants and
     # its T_rest(p).
     time_bytes_want: int = 0
@@ -1405,7 +1430,10 @@ class PullPacer:
         self._cost_fit: _CostFit | _CostSlope | None = None
         if self._cost_posted:
             self._cost_fit = _CostSlope(
-                config.cost_window, config.cost_post_s, config.cost_rx_s_per_byte
+                config.cost_window,
+                config.cost_post_s,
+                config.cost_rx_s_per_byte,
+                config.cost_min_stages,
             )
         elif self._cost:
             self._cost_fit = _CostFit(
@@ -1627,17 +1655,23 @@ class PullPacer:
                 # The KV taken past the room made the step longer.
                 adjusted = max(last - self._step_extra_posted / self.rate, 1e-6)
                 if self._cost_posted:
-                    # COST_POSTED: the measured step over the step computed
-                    # with the KV it posted (the Attention host's time for
-                    # it, and the link), nothing taken off.
+                    # COST_POSTED: the most r with max(r attn + c K, r
+                    # other, (D + K) / B) within the measured step, K the KV
+                    # it posted (the Attention host's time for it adds once,
+                    # outside the ratio), nothing taken off.
                     posted = self._fix_prev_posted
                     c = self._cost_coef[1]
                     self._last_adjusted = max(last - c * posted, 1e-6)
                     if self._cost_prev is not None:
                         attn, other, link = self._cost_prev
-                        den = max(attn + c * posted, other, link + posted / self.rate)
-                        if den > 0:
-                            self._ratios2.append(last / den)
+                        rest = max(other, link + posted / self.rate)
+                        cands = []
+                        if attn > 0:
+                            cands.append(max(last - c * posted, 1e-6) / attn)
+                        if rest > 0:
+                            cands.append(last / rest)
+                        if cands:
+                            self._ratios2.append(min(cands))
                 elif self._cost:
                     # COST: the step computed with the posts and the KV it
                     # took (the Attention host's time for them).
@@ -1680,6 +1714,8 @@ class PullPacer:
                 arrivals.popleft()
             self._cost_coef = self._cost_fit.solve(self._post_bytes())
             self.decision2.cost_clean = self._step_clean
+            if isinstance(self._cost_fit, _CostSlope):
+                self.decision2.cost_kv_stages = self._cost_fit.kv_stages
             self._step_clean = 0
         if self._two:
             self._mb_tokens = mb_tokens
@@ -1988,8 +2024,10 @@ class PullPacer:
     ) -> tuple[int, float, float, float, float]:
         """two_slo with FIX: the rules with the Attention host's time for the
         KV it receives. A step that receives ``K`` takes ``ratio x layers x
-        max(t_attn + c x K / layers, t_ffn, t_dispatch, t_combine)`` (``c``:
-        ``RECV_MS_PER_MB``, or with COST the fitted cost per byte) and at
+        max(t_attn + c x K / layers, t_ffn, t_dispatch, t_combine)``
+        (COST_POSTED: ``max(ratio x layers x t_attn + c x K, ratio x layers x
+        max(t_ffn, t_dispatch, t_combine))``; ``c``: ``RECV_MS_PER_MB``, or
+        with COST the fitted cost per byte) and at
         least ``(D + K) / B`` on the link (``B`` times LINK_MARGIN's
         ``f_link`` here). Returns the rule, ``K``, what it takes past the free
         room (with COST: past the link's room at ``B``, which is what FILL
@@ -2005,10 +2043,15 @@ class PullPacer:
         attn = layers * terms[0]
         other = layers * max(terms[1:]) if len(terms) > 1 else 0.0
 
+        outside = self._cost_posted
+
         def cpu_cap(t: float) -> float:
-            # The most KV with ratio x max(attn + c K, other) <= t.
+            # The most KV with ratio x max(attn + c K, other) <= t
+            # (COST_POSTED: max(ratio x attn + c K, ratio x other) <= t).
             if calc <= 0 or c <= 0:
                 return float("inf")
+            if outside:
+                return max((t - r * attn) / c, 0.0)
             return max((t / r - attn) / c, 0.0)
 
         def k_cap(t: float) -> float:
@@ -2033,7 +2076,12 @@ class PullPacer:
             cap = k
         d.fix_free = int(min(free, 2**62))
         d.fix_cap = int(min(k_cap(bound), 2**62))
-        t_cpu = r * max(attn + c * k, other) if calc > 0 else t_rest
+        if calc <= 0:
+            t_cpu = t_rest
+        elif outside:
+            t_cpu = max(r * attn + c * k, r * other)
+        else:
+            t_cpu = r * max(attn + c * k, other)
         return rule, k, extra, cap, max(t_cpu, t_rest, (d_now + k) / b)
 
     def _two_time_position(
