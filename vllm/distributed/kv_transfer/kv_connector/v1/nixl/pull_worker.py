@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
+import collections
 import contextlib
 import functools
 import os
@@ -175,6 +176,12 @@ def _note_two_slo(
 # at most VLLM_NIXL_KV_POST_THREAD_SWITCH_US (100), so that the thread gets
 # the interpreter soon after a READ is handed over.
 _POST_THREAD = os.environ.get("VLLM_NIXL_KV_POST_THREAD", "0") != "0"
+# VLLM_NIXL_KV_RELEASE_IN_WAIT=1 (with the paced pull's FILL; unset:
+# unchanged): a READ the pacer sees complete inside the step (it has read its
+# telemetry then) is released in a later wait for partial sums, one a poll,
+# instead of being checked again and released in get_finished; get_finished
+# releases those still left without checking them.
+_RELEASE_IN_WAIT = os.environ.get("VLLM_NIXL_KV_RELEASE_IN_WAIT", "0") != "0"
 _POST_SWITCH_S = (
     float(os.environ.get("VLLM_NIXL_KV_POST_THREAD_SWITCH_US", "100")) * 1e-6
 )
@@ -264,14 +271,27 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # start line above keeps its end (the launcher anchors it).
                 logger.info(
                     "Paced KV pull two_slo fixes: b_cap=%s quiet=%d check_due=%s "
-                    "post_thread=%s steplog=%s waitmark=%s",
+                    "post_thread=%s release_in_wait=%s steplog=%s waitmark=%s",
                     pace.b_cap,
                     pace.quiet,
                     pace.check_due,
                     _POST_THREAD,
+                    _RELEASE_IN_WAIT,
                     _KV_STEPLOG,
                     _KV_WAITMARK,
                 )
+        # RELEASE_IN_WAIT: the READs seen complete (request, handle,
+        # telemetry), not released yet, and the step's counts for kind 63.
+        self._done_seen: collections.deque | None = None
+        if _RELEASE_IN_WAIT:
+            if self._pacer is None or not self._pacer._fill:
+                raise ValueError(
+                    "VLLM_NIXL_KV_RELEASE_IN_WAIT=1 needs VLLM_NIXL_KV_PULL_PACE "
+                    "with VLLM_NIXL_KV_PULL_PACE_FILL=1"
+                )
+            self._done_seen = collections.deque()
+            self._waits_released = self._waits_release_ns = 0
+            pull_pacer.set_poll_hook(self._release_one_seen)
         # POST_THREAD: the READs handed over (request, handle, ...), those
         # not posted yet, per request how many, and the failed posts for the
         # model thread to handle; the lock also guards _recving_transfers.
@@ -323,6 +343,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 if held is not None:
                     seconds = max(seconds, (held[1] - held[0]) * 1e-9)
                 self._pacer.note_done(res.totalBytes, seconds)
+                if self._done_seen is not None:
+                    self._done_seen.append((request_id, handle, res))
             return state == "PROC"
         except Exception:
             # get_finished reports the failure when it checks the handle.
@@ -348,7 +370,50 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             else contextlib.nullcontext()
         )
         with pacer.lock, posts:
+            if self._done_seen is not None and transfers is self._recving_transfers:
+                # RELEASE_IN_WAIT: those seen complete, without checking them.
+                left = 0
+                while self._release_seen(transfers):
+                    left += 1
+                if (log := kv_readlog()) is not None:
+                    log.note(63, self._waits_released, self._waits_release_ns, left)
+                self._waits_released = self._waits_release_ns = 0
             return super()._pop_done_transfers(transfers)
+
+    def _release_seen(self, transfers: dict[str, list[int]]) -> bool:
+        """RELEASE_IN_WAIT: release the oldest READ seen complete, as
+        _pop_done_transfers does a complete one, if still listed (False: none
+        left)."""
+        assert self._done_seen is not None
+        while self._done_seen:
+            request_id, handle, res = self._done_seen.popleft()
+            handles = transfers.get(request_id)
+            if handles is None or handle not in handles:
+                continue
+            self.xfer_stats.record_transfer(res)
+            if (log := kv_readlog()) is not None:
+                log.finished(
+                    1, handle, res.totalBytes, res.xferDuration, res.postDuration
+                )
+            self.nixl_wrapper.release_xfer_handle(handle)
+            handles.remove(handle)
+            self._arrivals.pop(handle, None)
+            return True
+        return False
+
+    def _release_one_seen(self) -> None:
+        """RELEASE_IN_WAIT: one READ seen complete, in a wait (poll)."""
+        if not self._done_seen:
+            return
+        posts = (
+            self._post_lock if self._post_q is not None else contextlib.nullcontext()
+        )
+        w0 = time.perf_counter_ns()
+        with self._pacer.lock, posts:
+            released = self._release_seen(self._recving_transfers)
+        if released:
+            self._waits_released += 1
+            self._waits_release_ns += time.perf_counter_ns() - w0
 
     def _has_pending_reads(self, req_id: str) -> bool:
         if self._pacer is not None and self._pacer.pending(req_id):
@@ -447,6 +512,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super()._handle_failed_transfer(req_id, handle)
 
     def shutdown(self):
+        if getattr(self, "_done_seen", None) is not None:
+            pull_pacer.set_poll_hook(None)
+            self._done_seen.clear()
         if getattr(self, "_post_q", None) is not None:
             self._post_q.put(None)
             self._post_thread.join(timeout=2.0)

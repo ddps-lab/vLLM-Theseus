@@ -2872,7 +2872,19 @@ def on_inbound_wait() -> None:
             _wait_mark(w0, w1, time.time_ns())
 
 
+# VLLM_NIXL_KV_RELEASE_IN_WAIT: the worker's call, once a poll, to release a
+# READ the pacer has seen complete (None: off).
+_poll_hook: Callable[[], None] | None = None
+
+
+def set_poll_hook(hook: Callable[[], None] | None) -> None:
+    global _poll_hook
+    _poll_hook = hook
+
+
 def on_inbound_poll() -> None:
     """It is still waiting for the receive."""
     if _active is not None:
         _active.on_poll()
+    if _poll_hook is not None:
+        _poll_hook()

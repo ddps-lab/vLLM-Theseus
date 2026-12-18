@@ -94,6 +94,9 @@ logger = init_logger(__name__)
 #   kind 1 (complete): a = bytes, b = transfer us, c = post us (NIXL telemetry);
 #                      the time is when get_finished saw it, at the end of a step
 #   kind 2 (failed)
+#   kind 63 (VLLM_NIXL_KV_RELEASE_IN_WAIT, at get_finished): a = the READs
+#            released in the step's waits, b = their wall ns, c = those seen
+#            complete and released in get_finished
 #   kind 62 (VLLM_NIXL_KV_POST_THREAD, after kind 0): a = ns from the hand-over
 #            to the thread's transfer() call, b = transfer() wall ns, c = its
 #            thread CPU ns (kind 0's b is then make_prepped_xfer + transfer())
