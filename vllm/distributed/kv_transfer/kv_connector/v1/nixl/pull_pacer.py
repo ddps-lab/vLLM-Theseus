@@ -166,6 +166,11 @@ takes ``max(r x layers x t_attn + gamma_0 + gamma x K, ...)``: the ratio's
 candidate leaves ``gamma_0`` out as well, and the rules' CPU side counts it
 for any ``K`` > 0.
 
+``FILL_CAP=1`` (two_slo, Plan 22): rule 2 takes what waits up to the cap (the
+most ``K`` within the target step, what rules 3 and 4 take), at least
+``K_need``, in place of ``K_need``. A step that takes KV pays its fixed time
+once, so the KV comes in fewer steps; no step goes past the target.
+
 ``LINK_MARGIN=<f_link>`` (0 < f_link <= 1, default 1; below 1 with ``two_slo``
 and ``COST=1`` or ``FIX=1``): the rules' link side counts ``f_link x B``, so a
 step takes ``K`` with ``D + K <= f_link x T(K) x B``: the room ``T_rest x
@@ -425,6 +430,9 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_COST_FIXED`` (0, with ``COST_POSTED``): 1 fits
       a fixed cost of a step that takes KV with the cost per byte, per step
       against the steps without KV (see the module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_FILL_CAP`` (0, two_slo): 1 has rule 2 take
+      what waits up to the cap, at least ``K_need`` (see the module
+      docstring).
     * ``VLLM_NIXL_KV_PULL_PACE_LINK_MARGIN`` (1.0; below 1 with ``two_slo``
       and ``COST`` or ``FIX``): the share ``f_link`` of ``B`` the rules'
       link side counts (see the module docstring).
@@ -472,6 +480,7 @@ class PacerConfig:
         cost_window: int = 1024,
         cost_min_stages: int = 64,
         cost_fixed: bool = False,
+        fill_cap: bool = False,
         link_margin: float = 1.0,
         post_every: int = 1,
         postlog: bool = False,
@@ -550,6 +559,10 @@ class PacerConfig:
         if cost_fixed and not cost_posted:
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_COST_FIXED=1 needs COST_POSTED=1"
+            )
+        if fill_cap and policy != "two_slo":
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_FILL_CAP=1 needs the two_slo policy"
             )
         if cost_window < _FIT_SAMPLES_MIN:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_WINDOW must be >= 8")
@@ -644,6 +657,8 @@ class PacerConfig:
         self.cost_min_stages = cost_min_stages
         # COST_FIXED: a fixed cost of a step that takes KV, fitted per step.
         self.cost_fixed = cost_fixed
+        # FILL_CAP: rule 2 takes what waits up to the cap (at least K_need).
+        self.fill_cap = fill_cap
         # LINK_MARGIN: the share of B the rules' link side counts.
         self.link_margin = link_margin
         # POST_EVERY: FILL posts at every that many receives of a step (and
@@ -743,6 +758,7 @@ class PacerConfig:
             cost_window=int(_env_float(prefix + "COST_WINDOW", 1024)),
             cost_min_stages=int(_env_float(prefix + "COST_MIN_STAGES", 64)),
             cost_fixed=os.environ.get(prefix + "COST_FIXED", "0") != "0",
+            fill_cap=os.environ.get(prefix + "FILL_CAP", "0") != "0",
             link_margin=_env_float(prefix + "LINK_MARGIN", 1.0),
             post_every=int(_env_float(prefix + "POST_EVERY", 1)),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
@@ -2065,6 +2081,8 @@ class PullPacer:
             else:
                 if d_now + need <= bound * b:
                     rule, k = 2, need
+                    if cfg.fill_cap:
+                        k = max(need, min(bound * b - d_now, waiting))
                 else:
                     rule = 3 if d_min + need <= bound * b else 4
                     k = max(bound * b - d_now, 0.0)
@@ -2245,6 +2263,8 @@ class PullPacer:
             top = k_cap(bound)
             if need <= top:
                 rule, k = 2, need
+                if self.cfg.fill_cap:
+                    k = max(need, min(top, waiting))
             else:
                 fits = d_min + need <= bound * b and need <= cpu_cap(bound)
                 rule, k = (3 if fits else 4), top

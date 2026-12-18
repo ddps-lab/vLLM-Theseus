@@ -320,7 +320,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "post_thread=%s release_in_wait=%s steplog=%s waitmark=%s "
                     "runlog=%s combine_est=%s tpot_margin=%s ffn_gbps=%s "
                     "time_lower=%s cost_posted=%s cost_window=%d link_margin=%s "
-                    "cost_form=%s cost_min_stages=%d cost_fixed=%s",
+                    "cost_form=%s cost_min_stages=%d cost_fixed=%s fill_cap=%s",
                     pace.b_cap,
                     pace.quiet,
                     pace.check_due,
@@ -339,6 +339,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "outside_ratio" if pace.cost_posted else "-",
                     pace.cost_min_stages,
                     pace.cost_fixed,
+                    pace.fill_cap,
                 )
         # RELEASE_IN_WAIT: the READs seen complete (request, handle,
         # telemetry), not released yet, and the step's counts for kind 63.
