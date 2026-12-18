@@ -94,6 +94,9 @@ logger = init_logger(__name__)
 #   kind 1 (complete): a = bytes, b = transfer us, c = post us (NIXL telemetry);
 #                      the time is when get_finished saw it, at the end of a step
 #   kind 2 (failed)
+#   kind 62 (VLLM_NIXL_KV_POST_THREAD, after kind 0): a = ns from the hand-over
+#            to the thread's transfer() call, b = transfer() wall ns, c = its
+#            thread CPU ns (kind 0's b is then make_prepped_xfer + transfer())
 # With the paced pull (pull_pacer.py) every posted piece is a READ of its own,
 # and the end of a step in which KV was waiting or posted adds, with READ
 # number -1:
@@ -200,6 +203,10 @@ class _KvReadLog:
         number = self._numbers[handle] = self._next
         self._next += 1
         self._write(0, number, descs, post_ns, pp_rank)
+
+    def read_note(self, kind: int, handle: int, a: int, b: int, c: int) -> None:
+        """A record of a posted READ, with its number."""
+        self._write(kind, self._numbers.get(handle, -1), a, b, c)
 
     def finished(self, kind: int, handle: int | None, a: int, b: int, c: int) -> None:
         number = self._numbers.pop(handle, -1) if handle is not None else -1

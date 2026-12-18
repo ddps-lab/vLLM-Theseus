@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
+import contextlib
 import functools
 import os
+import queue
 import sys
+import threading
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -162,6 +165,21 @@ def _note_two_slo(
         log.note(55, int(c_post * 1e9), int(c_rx * 1e12), mark)
 
 
+# VLLM_NIXL_KV_POST_THREAD=1 (with the paced pull; unset: unchanged): a READ
+# of the paced pull is made (make_prepped_xfer) where it is decided and posted
+# (transfer) by a thread of its own. Over TCP, transfer() sends a request per
+# descriptor on the calling thread (about 13 us each) and lets go of the GIL
+# meanwhile, so the model thread goes on with its turn. Until the thread has
+# posted it, the READ counts as in flight and its request as pending (its
+# KV is not reported received). The interpreter's switch interval is set to
+# at most VLLM_NIXL_KV_POST_THREAD_SWITCH_US (100), so that the thread gets
+# the interpreter soon after a READ is handed over.
+_POST_THREAD = os.environ.get("VLLM_NIXL_KV_POST_THREAD", "0") != "0"
+_POST_SWITCH_S = (
+    float(os.environ.get("VLLM_NIXL_KV_POST_THREAD_SWITCH_US", "100")) * 1e-6
+)
+
+
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
 
@@ -246,13 +264,39 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # start line above keeps its end (the launcher anchors it).
                 logger.info(
                     "Paced KV pull two_slo fixes: b_cap=%s quiet=%d check_due=%s "
-                    "steplog=%s waitmark=%s",
+                    "post_thread=%s steplog=%s waitmark=%s",
                     pace.b_cap,
                     pace.quiet,
                     pace.check_due,
+                    _POST_THREAD,
                     _KV_STEPLOG,
                     _KV_WAITMARK,
                 )
+        # POST_THREAD: the READs handed over (request, handle, ...), those
+        # not posted yet, per request how many, and the failed posts for the
+        # model thread to handle; the lock also guards _recving_transfers.
+        self._post_q: queue.SimpleQueue | None = None
+        if _POST_THREAD:
+            if self._pacer is None or _POST_SWITCH_S <= 0:
+                raise ValueError(
+                    "VLLM_NIXL_KV_POST_THREAD=1 needs VLLM_NIXL_KV_PULL_PACE and "
+                    "VLLM_NIXL_KV_POST_THREAD_SWITCH_US > 0"
+                )
+            self._post_lock = threading.Lock()
+            self._post_queued: set[Any] = set()
+            self._post_pending: dict[str, int] = {}
+            self._post_failed: list[tuple[str, Any, Exception, str, int]] = []
+            self._post_q = queue.SimpleQueue()
+            sys.setswitchinterval(min(sys.getswitchinterval(), _POST_SWITCH_S))
+            self._post_thread = threading.Thread(
+                target=self._post_main, name="nixl-kv-post", daemon=True
+            )
+            self._post_thread.start()
+            logger.info(
+                "Paced KV pull: READs posted by a thread of their own, "
+                "switch interval %.0f us",
+                sys.getswitchinterval() * 1e6,
+            )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
         """For the pacer: asked until it answers no, once, for every piece.
@@ -263,6 +307,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         would read freed memory (seen as a segfault in getXferStatus).
         """
         request_id, handle = piece
+        if self._post_q is not None and handle in self._post_queued:
+            # POST_THREAD: handed over, not posted yet.
+            return True
         if handle not in self._recving_transfers.get(request_id, ()):
             return False
         try:
@@ -282,19 +329,32 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             return False
 
     def _nixl_strict_sync(self) -> bool:
-        # THREAD: the pacer's thread posts and checks READs too.
-        return os.environ.get("VLLM_NIXL_KV_PULL_PACE_THREAD", "0") != "0"
+        # THREAD: the pacer's thread posts and checks READs too; POST_THREAD:
+        # a thread posts them.
+        return (
+            os.environ.get("VLLM_NIXL_KV_PULL_PACE_THREAD", "0") != "0"
+            or _POST_THREAD
+        )
 
     def _pop_done_transfers(self, transfers: dict[str, list[int]]) -> set[str]:
         # THREAD: the pacer's thread must not ask about a handle released here.
         pacer = getattr(self, "_pacer", None)
         if pacer is None:
             return super()._pop_done_transfers(transfers)
-        with pacer.lock:
+        # POST_THREAD: the thread adds the READs it posts to ``transfers``.
+        posts = (
+            self._post_lock
+            if getattr(self, "_post_q", None) is not None
+            else contextlib.nullcontext()
+        )
+        with pacer.lock, posts:
             return super()._pop_done_transfers(transfers)
 
     def _has_pending_reads(self, req_id: str) -> bool:
-        return self._pacer is not None and self._pacer.pending(req_id)
+        if self._pacer is not None and self._pacer.pending(req_id):
+            return True
+        # POST_THREAD: READs handed over and not posted (or failed) yet.
+        return self._post_q is not None and self._post_pending.get(req_id, 0) > 0
 
     def _held_on_link(self, handle: Any) -> bool:
         held = self._arrivals.get(handle)
@@ -309,6 +369,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         pacer = self._pacer
         if pacer is None:
             return
+        if self._post_q is not None and self._post_failed:
+            self._post_failures()
         # GAP_AFTER: a receive not handled yet belongs to this step.
         pacer.flush_gap(every=True)
         before = pacer.pieces
@@ -385,6 +447,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super()._handle_failed_transfer(req_id, handle)
 
     def shutdown(self):
+        if getattr(self, "_post_q", None) is not None:
+            self._post_q.put(None)
+            self._post_thread.join(timeout=2.0)
+            for handle in list(self._post_queued):
+                self.nixl_wrapper.release_xfer_handle(handle)
+            self._post_queued.clear()
         pacer = getattr(self, "_pacer", None)
         if pacer is not None:
             pacer.clear()
@@ -831,6 +899,31 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 remote_block_descs_ids,
                 notif_msg=notif_id,
             )
+            if self._post_q is not None:
+                # POST_THREAD: the thread posts it (_post_main).
+                made_ns = time.monotonic_ns()
+                with self._post_lock:
+                    self._post_queued.add(handle)
+                    pending = self._post_pending.get(request_id, 0)
+                    self._post_pending[request_id] = pending + 1
+                self._post_q.put(
+                    (
+                        request_id,
+                        handle,
+                        nbytes,
+                        made_ns,
+                        made_ns - post_start_ns,
+                        len(local_block_descs_ids),
+                        remote_pp_rank,
+                        dst_engine_id,
+                        remote_rank,
+                    )
+                )
+                if pt is not None:
+                    pt[15] += made_ns - post_start_ns
+                    pt[17] += time.monotonic_ns() - made_ns
+                    pt[18] += 1
+                return handle
 
             # Begin async xfer.
             if pt is None:
@@ -871,6 +964,69 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
             self._handle_failed_transfer(request_id, handle)
             return None
+
+    def _post_main(self) -> None:
+        """POST_THREAD: post the READs handed over, in order."""
+        assert self._post_q is not None
+        while (item := self._post_q.get()) is not None:
+            (
+                request_id,
+                handle,
+                nbytes,
+                queued_ns,
+                make_ns,
+                descs,
+                pp_rank,
+                dst_engine_id,
+                remote_rank,
+            ) = item
+            t0, c0 = time.monotonic_ns(), time.thread_time_ns()
+            error: Exception | None = None
+            try:
+                self.nixl_wrapper.transfer(handle)
+            except Exception as e:
+                error = e
+            t1, c1 = time.monotonic_ns(), time.thread_time_ns()
+            if error is None:
+                if (log := kv_readlog()) is not None:
+                    log.posted(handle, descs, make_ns + t1 - t0, pp_rank)
+                    log.read_note(62, handle, t0 - queued_ns, t1 - t0, c1 - c0)
+                if self._recv_link is not None:
+                    arrival = self._recv_link.arrival_ns(nbytes, t1)
+                    self._arrivals[handle] = (t1, arrival)
+            with self._post_lock:
+                if error is None:
+                    # Listed before it leaves the hand-over set, so that a
+                    # look without the lock always finds it in one of them.
+                    self._recving_transfers[request_id].append(handle)
+                    self._post_pending[request_id] -= 1
+                    if not self._post_pending[request_id]:
+                        del self._post_pending[request_id]
+                else:
+                    # Handled (and no longer pending) on the model thread.
+                    self._post_failed.append(
+                        (request_id, handle, error, dst_engine_id, remote_rank)
+                    )
+                self._post_queued.discard(handle)
+
+    def _post_failures(self) -> None:
+        """POST_THREAD: the posts that failed, as _post_read handles them."""
+        with self._post_lock:
+            failed, self._post_failed = self._post_failed, []
+        for request_id, handle, error, dst_engine_id, remote_rank in failed:
+            self._log_failure(
+                failure_type="transfer_setup_failed",
+                req_id=request_id,
+                msg="Marking blocks as invalid",
+                error=error,
+                dst_engine_id=dst_engine_id,
+                remote_rank=remote_rank,
+            )
+            self._handle_failed_transfer(request_id, handle)
+            with self._post_lock:
+                self._post_pending[request_id] -= 1
+                if not self._post_pending[request_id]:
+                    del self._post_pending[request_id]
 
     def _get_new_notifs(self) -> set[str]:
         """
