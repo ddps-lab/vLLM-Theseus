@@ -237,6 +237,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.post_every,
                     pace.deadline_tpots,
                 )
+                # The receive cost fixes, on a line of their own so that the
+                # start line above keeps its end (the launcher anchors it).
+                logger.info("Paced KV pull two_slo fixes: b_cap=%s", pace.b_cap)
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
         """For the pacer: asked until it answers no, once, for every piece.

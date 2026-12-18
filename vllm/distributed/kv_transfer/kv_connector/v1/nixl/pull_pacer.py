@@ -163,6 +163,9 @@ at its pieces when partial sums arrive and while it waits, so:
   other KV was in flight and done before the next receive. Until four
   ``alpha`` samples are in, no ``B`` sample is taken (it would count the
   READ's start in and could hold ``B`` low): ``B`` stays ``GBPS``.
+  ``B_CAP=1`` keeps the median at most ``GBPS`` (a measured ``B`` above the
+  link counts pieces that partly came in before the time they are timed
+  from).
 * A window opens at a receive. It is expected to last the median of the
   recent times from the same receive of the step (layer and micro-batch) to
   the next one; the link is idle for that less the next partial sums'
@@ -301,6 +304,8 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_DEADLINE_TPOTS`` (0, ``two_slo``): the
       deadlines ``K_need`` plans for come that many TPOTs before the TTFT
       ends (see the module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_B_CAP`` (0, with ``FILL``): 1 keeps the
+      measured ``B`` at most ``GBPS`` (see the module docstring).
     """
 
     def __init__(
@@ -346,6 +351,7 @@ class PacerConfig:
         gap_after: str = "",
         switch_us: float = 0.0,
         deadline_tpots: float = 0.0,
+        b_cap: bool = False,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -411,6 +417,8 @@ class PacerConfig:
                 "VLLM_NIXL_KV_PULL_PACE_DEADLINE_TPOTS must be >= 0, and > 0 "
                 "needs the two_slo policy"
             )
+        if b_cap and not fill:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_B_CAP=1 needs FILL=1")
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
@@ -465,6 +473,8 @@ class PacerConfig:
         # DEADLINE_TPOTS: two_slo plans for deadlines that many TPOTs early.
         self.deadline_s = deadline_tpots * tpot_s
         self.deadline_tpots = deadline_tpots
+        # B_CAP: FILL's measured B is at most GBPS.
+        self.b_cap = b_cap
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
@@ -539,6 +549,7 @@ class PacerConfig:
             gap_after=os.environ.get(prefix + "GAP_AFTER", "").replace("0", ""),
             switch_us=_env_float(prefix + "SWITCH_US", 0.0),
             deadline_tpots=_env_float(prefix + "DEADLINE_TPOTS", 0.0),
+            b_cap=os.environ.get(prefix + "B_CAP", "0") != "0",
         )
 
 
@@ -2142,6 +2153,8 @@ class PullPacer:
                 self.b_sample_step += 1
                 if len(self._b_samples) >= 4:
                     self._b_now = _quantile(self._b_samples, 0.5)
+                    if self.cfg.b_cap:
+                        self._b_now = min(self._b_now, self.cfg.rate)
         if unseen or not still:
             self._chain_t = None
         elif on_time:
