@@ -194,14 +194,16 @@ at its pieces when partial sums arrive and while it waits, so:
 * ``COMBINE_EST=1`` (``two_slo``): the windows end before the next partial
   sums go on the link rather than before they are handled. The dispatches of
   the step not received yet (in order: a receive is that of the oldest)
-  give, with the median FFN time ``t_ffn`` of the recent FFN samples and the
+  give, with the median FFN time ``t_ffn`` of the recent FFN samples (the
+  FFN term's micro-batch without any: they come with the format switch) and the
   delay ``d`` from a dispatch to its FFN computation, the time each one's
   partial sums leave: ``e_k = max(dispatch_k + d, e_(k-1)) + t_ffn``, from the
   time the partial sums just received left. That time is the receive less
   their transfer (bytes at ``B``) and ``alpha`` when the engine was waiting
   for them, and their own prediction when it was not (handled later than
-  they came in); ``d`` is the 10th percentile of the recent samples (time
-  left - ``t_ffn`` - dispatch) at the receives waited for. A window ends
+  they came in, or waited for less than 50 us); ``d`` is the 10th
+  percentile of the recent samples (time left - ``t_ffn`` - dispatch) at the
+  receives waited for. A window ends
   ``MARGIN_US`` before the first ``e_k`` whose partial sums are not in yet
   (none while some are predicted on the link), and a small piece goes out
   while waiting only if it is in before the awaited partial sums are
@@ -617,6 +619,9 @@ class PacerConfig:
         )
 
 
+# COMBINE_EST: a receive was waited for (its partial sums came in during the
+# wait, not before it) if the wait before it lasted at least this long.
+_CE_WAITED_S = 50e-6
 # A finished piece of at least this size is a sample of the arrival rate.
 _RATE_MIN_BYTES = 256 * 1024
 # slo: step times needed before the measured one replaces the TPOT SLO.
@@ -1118,6 +1123,7 @@ class PullPacer:
         self._ce_disp: deque[float] = deque()
         self._ce_pred: deque[float] = deque()
         self._ce_ffn: deque[float] = deque(maxlen=32)
+        self._ce_ffn_terms: float | None = None
         self._ce_delay: deque[float] = deque(maxlen=64)
         self._ce_held_at = -1
         self.ce_cut_step = 0
@@ -1685,6 +1691,9 @@ class PullPacer:
         d.layers = self._layers
         d.tokens = -1 if tokens is None else tokens
         d.terms, d.round, d.ratio = terms, round_term, ratio
+        if self._ce and d.m and terms[1] > 0:
+            # COMBINE_EST: without FFN samples, the FFN term's micro-batch.
+            self._ce_ffn_terms = terms[1] / d.m
         d.coef_attn, d.coef_ffn = self.coef_attn, self.coef_ffn
         if self._cost_fit is not None:
             fit = self._cost_fit
@@ -2021,7 +2030,9 @@ class PullPacer:
             self._win_q_end = self._q_end
         self._inbound = float(inbound_bytes)
         if self._ce:
-            self._ce_receive(now, inbound_bytes, waited is not None)
+            self._ce_receive(
+                now, inbound_bytes, waited is not None and waited >= _CE_WAITED_S
+            )
         self._waiting = False
         self._quota = None
         last = bool(self._gaps_per_step) and self._gap_i == self._gaps_per_step
@@ -2512,7 +2523,7 @@ class PullPacer:
         the others leave are predicted again."""
         sent = self._ce_disp.popleft() if self._ce_disp else None
         pred = self._ce_pred.popleft() if self._ce_pred else None
-        ffn = _quantile(self._ce_ffn, 0.5) if self._ce_ffn else None
+        ffn = _quantile(self._ce_ffn, 0.5) if self._ce_ffn else self._ce_ffn_terms
         if waited or pred is None:
             left = now - inbound_bytes / self.rate - self.alpha
             if waited and pred is not None:
