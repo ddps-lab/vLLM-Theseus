@@ -183,6 +183,12 @@ every post of the step is capped by that ``K``, so they would post nothing
 until the step ends or the queue changes (``add``, ``drop``). Such a window
 keeps its estimate of the time to the next receive and its counts.
 
+``FIT_LEVEL_WINDOW=1`` (two_slo with ``FIT``, Plan 22): while the batch has
+not changed (the slopes stay), ``a_0`` and ``f_0`` are fitted to the samples
+of the whole ``FIT_WINDOW`` with the slopes in use, in place of the new
+samples only: a step's few Attention samples move ``a_0``, and with it
+``T_rest``, by more than the step time moves.
+
 ``LINK_MARGIN=<f_link>`` (0 < f_link <= 1, default 1; below 1 with ``two_slo``
 and ``COST=1`` or ``FIX=1``): the rules' link side counts ``f_link x B``, so a
 step takes ``K`` with ``D + K <= f_link x T(K) x B``: the room ``T_rest x
@@ -450,6 +456,9 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_DONE_SKIP`` (0, two_slo): 1 skips FILL's
       windows once nothing more fits in the step's ``K`` (see the module
       docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_FIT_LEVEL_WINDOW`` (0, two_slo): 1 fits
+      ``a_0``, ``f_0`` over the fit window while the slopes stay (see the
+      module docstring).
     * ``VLLM_NIXL_KV_PULL_PACE_LINK_MARGIN`` (1.0; below 1 with ``two_slo``
       and ``COST`` or ``FIX``): the share ``f_link`` of ``B`` the rules'
       link side counts (see the module docstring).
@@ -500,6 +509,7 @@ class PacerConfig:
         fill_cap: bool = False,
         waiting_sum: bool = False,
         done_skip: bool = False,
+        fit_level_window: bool = False,
         link_margin: float = 1.0,
         post_every: int = 1,
         postlog: bool = False,
@@ -586,6 +596,10 @@ class PacerConfig:
         if done_skip and policy != "two_slo":
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_DONE_SKIP=1 needs the two_slo policy"
+            )
+        if fit_level_window and policy != "two_slo":
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_FIT_LEVEL_WINDOW=1 needs the two_slo policy"
             )
         if cost_window < _FIT_SAMPLES_MIN:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_WINDOW must be >= 8")
@@ -686,6 +700,8 @@ class PacerConfig:
         self.waiting_sum = waiting_sum
         # DONE_SKIP: no FILL window once nothing more fits in the step's K.
         self.done_skip = done_skip
+        # FIT_LEVEL_WINDOW: a_0, f_0 over the fit window while the slopes stay.
+        self.fit_level_window = fit_level_window
         # LINK_MARGIN: the share of B the rules' link side counts.
         self.link_margin = link_margin
         # POST_EVERY: FILL posts at every that many receives of a step (and
@@ -788,6 +804,7 @@ class PacerConfig:
             fill_cap=os.environ.get(prefix + "FILL_CAP", "0") != "0",
             waiting_sum=os.environ.get(prefix + "WAITING_SUM", "0") != "0",
             done_skip=os.environ.get(prefix + "DONE_SKIP", "0") != "0",
+            fit_level_window=os.environ.get(prefix + "FIT_LEVEL_WINDOW", "0") != "0",
             link_margin=_env_float(prefix + "LINK_MARGIN", 1.0),
             post_every=int(_env_float(prefix + "POST_EVERY", 1)),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
@@ -1096,10 +1113,13 @@ class _Fit:
     stay and ``c_0`` is fitted to the new samples. Otherwise least squares
     over the last ``window`` samples or more (whole fits' samples), where a
     slope whose input does not vary in them, or that moves with the other
-    input (``x_2`` then), keeps its value. Slopes are at least 0."""
+    input (``x_2`` then), keeps its value. Slopes are at least 0. With
+    ``level_window`` ``c_0`` is fitted to the window's samples while the
+    slopes stay."""
 
-    def __init__(self, window: int) -> None:
+    def __init__(self, window: int, level_window: bool = False) -> None:
         self._window = window
+        self._level_window = level_window
         # The samples (x_1, x_2, y) since the last fit.
         self.samples: list[tuple[float, float, float]] = []
         # The sums of every fit's samples in the window (n and the sums of
@@ -1143,6 +1163,9 @@ class _Fit:
         prev, self._prev = self._prev, (m_1, m_2)
         _, k_1, k_2 = coef
         if prev is not None and _close(m_1, prev[0]) and _close(m_2, prev[1]):
+            if self._level_window:
+                n, s_1, s_2, s_y = self._sums[:4]
+                return ((s_y - k_1 * s_1 - k_2 * s_2) / n, k_1, k_2)
             return (s_y / n_new - k_1 * m_1 - k_2 * m_2, k_1, k_2)
         n, s_1, s_2, s_y, s_11, s_22, s_12, s_1y, s_2y = self._sums
         m_1, m_2, m_y = s_1 / n, s_2 / n, s_y / n
@@ -1601,8 +1624,9 @@ class PullPacer:
         # its context, its own computation measured here) and of an FFN rank's
         # (active experts, rows received, its GPU time, from the partial sums'
         # notifications); the real tokens and context of each micro-batch.
-        self._fit_attn = _Fit(config.fit_window) if self._two and config.fit else None
-        self._fit_ffn = _Fit(config.fit_window) if self._two and config.fit else None
+        fit, level = self._two and config.fit, config.fit_level_window
+        self._fit_attn = _Fit(config.fit_window, level) if fit else None
+        self._fit_ffn = _Fit(config.fit_window, level) if fit else None
         # COST: the receive costs of an Attention stage, fitted from its time
         # (posts made in it, KV bytes that came in during it); the KV's
         # arrival on the link (FILL's queue: start, end, bytes); the posts of

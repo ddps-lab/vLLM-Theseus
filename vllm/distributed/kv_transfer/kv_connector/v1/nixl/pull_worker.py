@@ -347,7 +347,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "runlog=%s combine_est=%s tpot_margin=%s ffn_gbps=%s "
                     "time_lower=%s cost_posted=%s cost_window=%d link_margin=%s "
                     "cost_form=%s cost_min_stages=%d cost_fixed=%s fill_cap=%s "
-                    "waiting_sum=%s done_skip=%s",
+                    "waiting_sum=%s done_skip=%s fit_level_window=%s",
                     pace.b_cap,
                     pace.quiet,
                     pace.check_due,
@@ -369,6 +369,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.fill_cap,
                     pace.waiting_sum,
                     pace.done_skip,
+                    pace.fit_level_window,
                 )
         # RELEASE_IN_WAIT: the READs seen complete (request, handle,
         # telemetry), not released yet, and the step's counts for kind 63.
