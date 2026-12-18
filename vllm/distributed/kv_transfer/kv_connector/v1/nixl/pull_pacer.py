@@ -216,8 +216,13 @@ at its pieces when partial sums arrive and while it waits, so:
 * ``COMBINE_EST=1`` (``two_slo``): the windows end before the next partial
   sums go on the link rather than before they are handled. The dispatches of
   the step not received yet (in order: a receive is that of the oldest)
-  give, with the median FFN time ``t_ffn`` of the recent FFN samples (the
-  FFN term's micro-batch without any: they come with the format switch) and the
+  give, with the median FFN time ``t_ffn`` of the recent FFN samples (they
+  come with the format switch; without any, the median of the recent times
+  between two partial sums of a step leaving, both seen by receives waited
+  for, when the later one's dispatch was in at the FFN rank before the
+  earlier left: its bytes at the FFN rank's port, ``FFN_GBPS`` or ``B``,
+  times the Attention ranks per FFN rank, plus ``alpha``; the FFN term's
+  micro-batch until 4 such times are seen) and the
   delay ``d`` from a dispatch to its FFN computation, the time each one's
   partial sums leave: ``e_k = max(dispatch_k + d, e_(k-1)) + t_ffn``, from the
   time the partial sums just received left. That time is the receive less
@@ -690,6 +695,9 @@ class PacerConfig:
 # COMBINE_EST: a receive was waited for (its partial sums came in during the
 # wait, not before it) if the wait before it lasted at least this long.
 _CE_WAITED_S = 50e-6
+# COMBINE_EST: FFN times seen by the receives needed (without GPU samples)
+# before their median replaces the FFN term's micro-batch.
+_CE_SEEN_MIN = 4
 # A finished piece of at least this size is a sample of the arrival rate.
 _RATE_MIN_BYTES = 256 * 1024
 # slo: step times needed before the measured one replaces the TPOT SLO.
@@ -1259,15 +1267,20 @@ class PullPacer:
         self.windows_step = 0
         self.window_fallback_step = 0
         self.quiet_skip_step = 0
-        # COMBINE_EST: when the step's dispatches not received yet went out,
-        # when their partial sums are predicted to leave, the recent FFN times
-        # and dispatch-to-FFN delays; per step the windows cut, the bytes
-        # they lost and the waits a small piece was held back in, and per
-        # receive waited for, the prediction less the time seen (seconds).
+        # COMBINE_EST: when the step's dispatches not received yet went out
+        # and were in at an FFN rank, when their partial sums are predicted
+        # to leave, the recent FFN times (GPU samples, else the times between
+        # two partial sums leaving that the receives saw) and dispatch-to-FFN
+        # delays; per step the windows cut, the bytes they lost and the waits
+        # a small piece was held back in, and per receive waited for, the
+        # prediction less the time seen (seconds).
         self._ce = self._acting and self._fill and config.combine_est
         self._ce_disp: deque[float] = deque()
+        self._ce_disp_in: deque[float] = deque()
         self._ce_pred: deque[float] = deque()
         self._ce_ffn: deque[float] = deque(maxlen=32)
+        self._ce_ffn_seen: deque[float] = deque(maxlen=32)
+        self._ce_left: float | None = None
         self._ce_ffn_terms: float | None = None
         self._ce_delay: deque[float] = deque(maxlen=64)
         self._ce_held_at = -1
@@ -1678,7 +1691,9 @@ class PullPacer:
             self.quiet_skip_step = 0
             if self._ce:
                 self._ce_disp.clear()
+                self._ce_disp_in.clear()
                 self._ce_pred.clear()
+                self._ce_left = None
                 self._ce_held_at = -1
                 self.ce_cut_step = self.ce_held_step = 0
                 self.ce_cut_bytes_step = 0.0
@@ -2388,7 +2403,11 @@ class PullPacer:
         (0: not known)."""
         if self._two:
             if self._ce:
-                self._ce_disp.append(self._clock())
+                sent = self._clock()
+                self._ce_disp.append(sent)
+                port = self.cfg.ffn_rate or self.rate
+                share = max(1.0, attention_ranks / max(ffn_ranks, 1))
+                self._ce_disp_in.append(sent + nbytes * share / port + self.alpha)
             self._step_dispatch += nbytes
             self._step_rows += rows
             self._ranks = (attention_ranks, ffn_ranks)
@@ -2749,8 +2768,14 @@ class PullPacer:
         it), its dispatch leaves the queue and the times the partial sums of
         the others leave are predicted again."""
         sent = self._ce_disp.popleft() if self._ce_disp else None
+        sent_in = self._ce_disp_in.popleft() if self._ce_disp_in else None
         pred = self._ce_pred.popleft() if self._ce_pred else None
-        ffn = _quantile(self._ce_ffn, 0.5) if self._ce_ffn else self._ce_ffn_terms
+        if self._ce_ffn:
+            ffn = _quantile(self._ce_ffn, 0.5)
+        elif len(self._ce_ffn_seen) >= _CE_SEEN_MIN:
+            ffn = _quantile(self._ce_ffn_seen, 0.5)
+        else:
+            ffn = self._ce_ffn_terms
         if waited or pred is None:
             left = now - inbound_bytes / self.rate - self.alpha
             if waited and pred is not None:
@@ -2759,6 +2784,19 @@ class PullPacer:
                 self._ce_delay.append(left - ffn - sent)
         else:
             left = pred
+        # Without GPU samples: when the partial sums before these in the step
+        # left at a time seen too and this dispatch was in by then, the FFN
+        # rank went on to it at once, so the time between the two leaving is
+        # its FFN time.
+        before = self._ce_left
+        if (
+            waited
+            and before is not None
+            and sent_in is not None
+            and sent_in <= before < left
+        ):
+            self._ce_ffn_seen.append(left - before)
+        self._ce_left = left if waited else None
         self._ce_pred.clear()
         if ffn is None or len(self._ce_delay) < 4:
             return
