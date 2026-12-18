@@ -245,10 +245,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # The receive cost fixes, on a line of their own so that the
                 # start line above keeps its end (the launcher anchors it).
                 logger.info(
-                    "Paced KV pull two_slo fixes: b_cap=%s quiet=%d steplog=%s "
-                    "waitmark=%s",
+                    "Paced KV pull two_slo fixes: b_cap=%s quiet=%d check_due=%s "
+                    "steplog=%s waitmark=%s",
                     pace.b_cap,
                     pace.quiet,
+                    pace.check_due,
                     _KV_STEPLOG,
                     _KV_WAITMARK,
                 )

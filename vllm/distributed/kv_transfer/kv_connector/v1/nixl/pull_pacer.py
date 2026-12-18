@@ -182,6 +182,15 @@ at its pieces when partial sums arrive and while it waits, so:
   median then climbs with the KV the windows carry); a time is kept that
   many steps, so that while KV comes in at every step the window falls back
   to the Attention's own time rather than to old times.
+* ``CHECK_DUE=1``: a look checks a piece in flight (``check_xfer_state``)
+  only from shortly before its predicted end (the end of the KV ahead of it
+  plus its bytes at ``B``, less the larger of ``_ON_TIME_S`` and a quarter of
+  its own time), so that the receives and the polls do not check pieces that
+  cannot have come in yet; until then it counts as in flight. A piece that
+  ends near its predicted end is still seen on time (it is looked at before
+  and after), so the ``B`` and ``alpha`` samples stay as they are; NIXL's
+  telemetry would not do (its transfer time ends when a check first sees
+  the piece complete).
 * At every look it posts what still fits before the window ends: (end -
   max(now + ``alpha``, the predicted end of the KV in flight)) x ``B``, within
   the window's amount, the quota and the step's ``K``; a piece in flight is
@@ -315,6 +324,9 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_QUIET`` (0, with ``FILL``): > 0 times a
       window only when it had no KV on the link, and keeps a time that many
       steps (see the module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_CHECK_DUE`` (0, with ``FILL``): 1 checks a
+      piece in flight only from shortly before its predicted end (see the
+      module docstring).
     """
 
     def __init__(
@@ -362,6 +374,7 @@ class PacerConfig:
         deadline_tpots: float = 0.0,
         b_cap: bool = False,
         quiet: int = 0,
+        check_due: bool = False,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -429,6 +442,8 @@ class PacerConfig:
             )
         if b_cap and not fill:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_B_CAP=1 needs FILL=1")
+        if check_due and not fill:
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_CHECK_DUE=1 needs FILL=1")
         if quiet < 0 or (quiet and not fill):
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_QUIET must be >= 0, and > 0 needs FILL=1"
@@ -492,6 +507,9 @@ class PacerConfig:
         # QUIET: FILL times a window only when it had no KV on the link, and
         # keeps a time that many steps (0: off).
         self.quiet = quiet
+        # CHECK_DUE: FILL checks a piece only from shortly before its
+        # predicted end.
+        self.check_due = check_due
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
@@ -568,6 +586,7 @@ class PacerConfig:
             deadline_tpots=_env_float(prefix + "DEADLINE_TPOTS", 0.0),
             b_cap=os.environ.get(prefix + "B_CAP", "0") != "0",
             quiet=int(_env_float(prefix + "QUIET", 0.0)),
+            check_due=os.environ.get(prefix + "CHECK_DUE", "0") != "0",
         )
 
 
@@ -585,6 +604,9 @@ _POLL_EVERY_S = 50e-6
 # completions are seen one after the other; the times between two on-time
 # completions shorter than _FILL_GAP_MIN_S are no rate sample.
 _ON_TIME_S = 200e-6
+# CHECK_DUE: a piece is checked from this share of its own time (or
+# _ON_TIME_S, if more) before its predicted end.
+_DUE_SHARE = 0.25
 _FILL_MIN_BYTES = 32 * 1024
 _FILL_TAIL_MIN = 64 * 1024
 _FILL_SPLIT_EVERY = 4
@@ -1026,6 +1048,8 @@ class PullPacer:
         # on-time completions of the step.
         self._fill = self._acting and config.fill
         self._fly: dict[Any, list[Any]] = {}
+        # CHECK_DUE: per piece in flight, when a look starts checking it.
+        self._fly_due: dict[Any, float] = {}
         self._q_end = 0.0
         self._fill_until = 0.0
         self._gap_left = 0.0
@@ -1231,6 +1255,7 @@ class PullPacer:
         self._totals.clear()
         self._flying.clear()
         self._fly.clear()
+        self._fly_due.clear()
         self._deadline.clear()
         self._deadline_raw.clear()
 
@@ -2168,14 +2193,21 @@ class PullPacer:
         still: list[Any] = []
         on_time: list[list[Any]] = []
         unseen = False
+        due = self._fly_due if self.cfg.check_due else None
         for handle in self._flying:
             info = self._fly.get(handle)
+            if due is not None and now < due.get(handle, 0.0):
+                # CHECK_DUE: it cannot have come in yet; not looked at.
+                still.append(handle)
+                continue
             if self._in_flight(handle):
                 if info is not None:
                     info[2] = now
                 still.append(handle)
                 continue
             self._fly.pop(handle, None)
+            if due is not None:
+                due.pop(handle, None)
             if info is not None and now - info[2] <= _ON_TIME_S:
                 on_time.append(info)
             else:
@@ -2629,6 +2661,11 @@ class PullPacer:
                     self._fly[handle] = [now, nbytes, now, not self._flying]
                     start = max(self._q_end, now + self.alpha)
                     self._q_end = start + nbytes / self.rate
+                    if self.cfg.check_due:
+                        own = nbytes / self.rate
+                        self._fly_due[handle] = self._q_end - max(
+                            _ON_TIME_S, _DUE_SHARE * own
+                        )
                     if self._cost:
                         self._arrivals.append((start, self._q_end, nbytes))
                         self._stage_posts += 1
