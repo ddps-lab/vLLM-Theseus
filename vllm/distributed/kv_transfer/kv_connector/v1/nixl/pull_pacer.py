@@ -237,8 +237,10 @@ at its pieces when partial sums arrive and while it waits, so:
   times the Attention ranks per FFN rank, plus ``alpha``; the FFN term's
   micro-batch until 4 such times are seen) and the
   delay ``d`` from a dispatch to its FFN computation, the time each one's
-  partial sums leave: ``e_k = max(dispatch_k + d, e_(k-1)) + t_ffn``, from the
-  time the partial sums just received left. That time is the receive less
+  partial sums leave: ``e_k = max(max(dispatch_k + d, e_(k-1)) + t_ffn,
+  e_(k-1) + transfer)`` (the partial sums before them pass the same port
+  first; the transfer as below), from the time the partial sums just received
+  left. That time is the receive less
   their transfer and ``alpha`` when the engine was waiting for them (the
   transfer at the slower of ``B`` and, with ``FFN_GBPS``, this rank's share
   of the FFN rank's port: ``FFN_GBPS`` over the Attention ranks per FFN
@@ -2875,8 +2877,11 @@ class PullPacer:
         if ffn is None or len(self._ce_delay) < 4:
             return
         delay = max(_quantile(self._ce_delay, 0.1), 0.0)
+        # Partial sums leave no closer than their transfer: the ones before
+        # them pass the same port first.
+        transfer = self._ce_transfer(inbound_bytes)
         for out in self._ce_disp:
-            left = max(out + delay, left) + ffn
+            left = max(max(out + delay, left) + ffn, left + transfer)
             self._ce_pred.append(left)
 
     def _ce_transfer(self, nbytes: float) -> float:
