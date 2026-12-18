@@ -191,6 +191,21 @@ at its pieces when partial sums arrive and while it waits, so:
   and after), so the ``B`` and ``alpha`` samples stay as they are; NIXL's
   telemetry would not do (its transfer time ends when a check first sees
   the piece complete).
+* ``COMBINE_EST=1`` (``two_slo``): the windows end before the next partial
+  sums go on the link rather than before they are handled. The dispatches of
+  the step not received yet (in order: a receive is that of the oldest)
+  give, with the median FFN time ``t_ffn`` of the recent FFN samples and the
+  delay ``d`` from a dispatch to its FFN computation, the time each one's
+  partial sums leave: ``e_k = max(dispatch_k + d, e_(k-1)) + t_ffn``, from the
+  time the partial sums just received left. That time is the receive less
+  their transfer (bytes at ``B``) and ``alpha`` when the engine was waiting
+  for them, and their own prediction when it was not (handled later than
+  they came in); ``d`` is the 10th percentile of the recent samples (time
+  left - ``t_ffn`` - dispatch) at the receives waited for. A window ends
+  ``MARGIN_US`` before the first ``e_k`` whose partial sums are not in yet
+  (none while some are predicted on the link), and a small piece goes out
+  while waiting only if it is in before the awaited partial sums are
+  predicted to leave.
 * At every look it posts what still fits before the window ends: (end -
   max(now + ``alpha``, the predicted end of the KV in flight)) x ``B``, within
   the window's amount, the quota and the step's ``K``; a piece in flight is
@@ -327,6 +342,9 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_CHECK_DUE`` (0, with ``FILL``): 1 checks a
       piece in flight only from shortly before its predicted end (see the
       module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_COMBINE_EST`` (0, with ``two_slo`` and
+      ``FILL``): 1 ends the windows before the next partial sums are
+      predicted to go on the link (see the module docstring).
     """
 
     def __init__(
@@ -375,6 +393,7 @@ class PacerConfig:
         b_cap: bool = False,
         quiet: int = 0,
         check_due: bool = False,
+        combine_est: bool = False,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -444,6 +463,10 @@ class PacerConfig:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_B_CAP=1 needs FILL=1")
         if check_due and not fill:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_CHECK_DUE=1 needs FILL=1")
+        if combine_est and not (fill and policy == "two_slo"):
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_COMBINE_EST=1 needs FILL=1 and two_slo"
+            )
         if quiet < 0 or (quiet and not fill):
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_QUIET must be >= 0, and > 0 needs FILL=1"
@@ -510,6 +533,9 @@ class PacerConfig:
         # CHECK_DUE: FILL checks a piece only from shortly before its
         # predicted end.
         self.check_due = check_due
+        # COMBINE_EST: FILL's windows end before the next partial sums are
+        # predicted to go on the link.
+        self.combine_est = combine_est
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
@@ -587,6 +613,7 @@ class PacerConfig:
             b_cap=os.environ.get(prefix + "B_CAP", "0") != "0",
             quiet=int(_env_float(prefix + "QUIET", 0.0)),
             check_due=os.environ.get(prefix + "CHECK_DUE", "0") != "0",
+            combine_est=os.environ.get(prefix + "COMBINE_EST", "0") != "0",
         )
 
 
@@ -1082,6 +1109,21 @@ class PullPacer:
         self.windows_step = 0
         self.window_fallback_step = 0
         self.quiet_skip_step = 0
+        # COMBINE_EST: when the step's dispatches not received yet went out,
+        # when their partial sums are predicted to leave, the recent FFN times
+        # and dispatch-to-FFN delays; per step the windows cut, the bytes
+        # they lost and the waits a small piece was held back in, and per
+        # receive waited for, the prediction less the time seen (seconds).
+        self._ce = self._acting and self._fill and config.combine_est
+        self._ce_disp: deque[float] = deque()
+        self._ce_pred: deque[float] = deque()
+        self._ce_ffn: deque[float] = deque(maxlen=32)
+        self._ce_delay: deque[float] = deque(maxlen=64)
+        self._ce_held_at = -1
+        self.ce_cut_step = 0
+        self.ce_cut_bytes_step = 0.0
+        self.ce_held_step = 0
+        self.ce_errors: list[float] = []
         self.b_sample_count = 0
         self.b_sample_step = 0
         self.alpha_sample_count = 0
@@ -1458,6 +1500,12 @@ class PullPacer:
             self.windows_step = 0
             self.window_fallback_step = 0
             self.quiet_skip_step = 0
+            if self._ce:
+                self._ce_disp.clear()
+                self._ce_pred.clear()
+                self._ce_held_at = -1
+                self.ce_cut_step = self.ce_held_step = 0
+                self.ce_cut_bytes_step = 0.0
             self._step_no += 1
             if self.cfg.quiet:
                 oldest = self._step_no - self.cfg.quiet
@@ -1972,6 +2020,8 @@ class PullPacer:
             self._win_pieces = self.pieces
             self._win_q_end = self._q_end
         self._inbound = float(inbound_bytes)
+        if self._ce:
+            self._ce_receive(now, inbound_bytes, waited is not None)
         self._waiting = False
         self._quota = None
         last = bool(self._gaps_per_step) and self._gap_i == self._gaps_per_step
@@ -2099,6 +2149,8 @@ class PullPacer:
         with ``node_experts`` of the ``experts``, a token choosing ``top_k``
         (0: not known)."""
         if self._two:
+            if self._ce:
+                self._ce_disp.append(self._clock())
             self._step_dispatch += nbytes
             self._step_rows += rows
             self._ranks = (attention_ranks, ffn_ranks)
@@ -2111,6 +2163,8 @@ class PullPacer:
         on ``active`` experts in ``gpu_ns``."""
         if self._fit_ffn is not None and gpu_ns > 0:
             self._fit_ffn.samples.append((active, rows, gpu_ns * 1e-9))
+        if self._ce and gpu_ns > 0:
+            self._ce_ffn.append(gpu_ns * 1e-9)
 
     @_turn("skip")
     def on_poll(self) -> None:
@@ -2308,7 +2362,10 @@ class PullPacer:
         wait_at = None
         if self._gap_i % _FILL_SPLIT_EVERY == 1 and len(self._own) >= 4:
             wait_at = now + _quantile(self._own, 0.5)
-        self._fill_window(now, room, left + 1, wait_at=wait_at, idle=idle)
+        limit = self._ce_limit(now) if self._ce else None
+        self._fill_window(
+            now, room, left + 1, wait_at=wait_at, idle=idle, limit=limit
+        )
         waits = self._slot_wait.get(self._gap_i)
         if (
             self.cfg.ahead
@@ -2361,6 +2418,7 @@ class PullPacer:
         share: bool = True,
         wait_at: float | None = None,
         idle: float | None = None,
+        limit: float | None = None,
     ) -> int:
         """FILL: a window of ``room`` seconds from ``now`` with
         ``receives_left`` receives of the step ahead (``share``: it takes its
@@ -2369,13 +2427,20 @@ class PullPacer:
         ``wait_at``: when the engine is expected to start waiting; the
         window's end from then goes out as two pieces, so that both end while
         the engine waits (and looks). ``idle``: the window's idle link time,
-        what counts as its room (default ``room``)."""
+        what counts as its room (default ``room``). ``limit`` (COMBINE_EST):
+        the seconds from ``now`` before the next partial sums leave."""
         b = self.rate
         room_bytes = max(room, 0.0) * b
         amount = self._slo_amount(room_bytes, receives_left, share)
         self._piece_room = None
         ahead, self._pre_bytes, self._pre_handle = self._pre_bytes, 0, None
         idle_bytes = room_bytes if idle is None else max(idle * b, room_bytes)
+        if limit is not None and amount > max(limit, 0.0) * b:
+            cut = amount - max(limit, 0.0) * b
+            self.ce_cut_step += 1
+            self.ce_cut_bytes_step += cut
+            amount -= cut
+            idle_bytes = min(idle_bytes, amount)
         self._gap_room_left = max(idle_bytes - ahead, 0.0)
         self._gap_left = max(amount - ahead, 0.0)
         if self._quota is not None:
@@ -2426,12 +2491,55 @@ class PullPacer:
             return
         late = due if due is not None else self._fill_until
         if small and now >= late and not self._flying and self.cfg.small_bytes:
+            if self._ce:
+                limit = self._ce_limit(now, waiting=True)
+                piece_s = alpha + self.cfg.small_bytes / self.rate
+                if limit is not None and piece_s > limit:
+                    if self._ce_held_at != self._gap_i:
+                        self._ce_held_at = self._gap_i
+                        self.ce_held_step += 1
+                    return
             # The receive is late: one small piece at a time.
             if self._quota is not None and self._quota <= 0:
                 self._waiting = False
                 return
             self._take(self.cfg.small_bytes)
             self._flying_small = True
+
+    def _ce_receive(self, now: float, inbound_bytes: int, waited: bool) -> None:
+        """COMBINE_EST: at a receive (``waited``: the engine was waiting for
+        it), its dispatch leaves the queue and the times the partial sums of
+        the others leave are predicted again."""
+        sent = self._ce_disp.popleft() if self._ce_disp else None
+        pred = self._ce_pred.popleft() if self._ce_pred else None
+        ffn = _quantile(self._ce_ffn, 0.5) if self._ce_ffn else None
+        if waited or pred is None:
+            left = now - inbound_bytes / self.rate - self.alpha
+            if waited and pred is not None:
+                self.ce_errors.append(pred - left)
+            if waited and sent is not None and ffn is not None:
+                self._ce_delay.append(left - ffn - sent)
+        else:
+            left = pred
+        self._ce_pred.clear()
+        if ffn is None or len(self._ce_delay) < 4:
+            return
+        delay = max(_quantile(self._ce_delay, 0.1), 0.0)
+        for out in self._ce_disp:
+            left = max(out + delay, left) + ffn
+            self._ce_pred.append(left)
+
+    def _ce_limit(self, now: float, waiting: bool = False) -> float | None:
+        """COMBINE_EST: the seconds from ``now`` before partial sums not in
+        yet are predicted to leave (0 while some are predicted on the link;
+        None: nothing predicted). Those predicted in already are past, but
+        not, while ``waiting``, the ones waited for."""
+        transfer = self._inbound / self.rate
+        for i, left in enumerate(self._ce_pred):
+            if left + transfer <= now and not (waiting and i == 0):
+                continue
+            return max(left - now - self.cfg.margin_s, 0.0)
+        return None
 
     def _posts_next(self) -> bool:
         """FILL: whether the next receive opens a window (with POST_EVERY,

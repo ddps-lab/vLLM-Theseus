@@ -152,6 +152,11 @@ logger = init_logger(__name__)
 #            those whose receive had fewer than two times (the window's room
 #            then comes from the Attention's own time), c = the step's
 #            window times QUIET left out
+#   kind 65 (COMBINE_EST): a = the step's windows cut to end before the next
+#            partial sums leave, b = the bytes they lost, c = the waits in
+#            which a small piece was held back; then one kind 66 per receive
+#            waited for: a = its predicted leaving time less the time seen
+#            (ns)
 #   kind 46 (FIX, at the step's start): a = the KV the step takes without
 #            making T_rest longer, b = the most it takes within the step
 #            target, c = the time between steps in use (us, median)
