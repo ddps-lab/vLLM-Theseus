@@ -40,6 +40,8 @@ runs over plain NCCL (TCP sockets are fine). Micro-batch overlap is
 automatically (the count exchange is a host sync). ``num_experts`` must be
 divisible by the EP size, EPLB is not supported. ``VLLM_P2P_NCCL_DEBUG=1|2``
 prints per-layer plan/dispatch logs (2 also validates received expert ids).
+``VLLM_P2P_PLAN_FUSED=1`` runs the plan's device part as one Triton kernel on
+CUDA (``p2p_plan_triton.py``; same counts and ordering).
 """
 
 from __future__ import annotations
@@ -59,6 +61,10 @@ logger = logging.getLogger("vllm.distributed.device_communicators.p2p_nccl_all2a
 # per-layer counts, bytes and host-wait time (first 8 calls, then every 64th);
 # =2 additionally runs sanity checks that synchronize with the device.
 _DEBUG = int(os.environ.get("VLLM_P2P_NCCL_DEBUG", "0") or 0)
+
+
+# One Triton kernel for the plan (CUDA only; see p2p_plan_triton.py).
+_PLAN_FUSED = os.environ.get("VLLM_P2P_PLAN_FUSED", "0") == "1"
 
 
 def _should_log(n: int) -> bool:
@@ -113,6 +119,8 @@ class P2pAll2AllPendingPlan:
     num_tokens: int
     # argsort of the destination-major keys, length world_size * num_tokens.
     order: torch.Tensor
+    # order % num_tokens, when the plan kernel wrote it (VLLM_P2P_PLAN_FUSED).
+    perm: torch.Tensor | None = None
 
 
 class P2pAll2AllEngine:
@@ -195,6 +203,11 @@ class P2pAll2AllEngine:
         # mask_rows_past: per (slot, buffer address), how many leading rows
         # may still hold expert ids from an earlier dispatch.
         self._dirty_rows: dict[tuple[int, int], int] = {}
+        self._plan_kernel = None
+        if _PLAN_FUSED and self.device.type == "cuda":
+            from vllm.distributed.device_communicators import p2p_plan_triton
+
+            self._plan_kernel = p2p_plan_triton
 
     # ------------------------------------------------------------------ plan
     def _count_buf(self, slot: int) -> torch.Tensor:
@@ -252,6 +265,9 @@ class P2pAll2AllEngine:
             )
         self._zero_send_slots.discard(slot)
 
+        if self._plan_kernel is not None:
+            return self._begin_plan_fused(topk_ids, slot, expert_owner, rank_of)
+
         # [theseus expert placement] per-pair ranks win over any table, a
         # per-call table over the engine's.
         if rank_of is None:
@@ -279,6 +295,42 @@ class P2pAll2AllEngine:
             dest.view(-1), size=world * num_tokens, fill_value=world * num_tokens
         ).view(-1)
         return P2pAll2AllPendingPlan(slot=slot, num_tokens=num_tokens, order=order)
+
+    def _begin_plan_fused(
+        self,
+        topk_ids: torch.Tensor,
+        slot: int,
+        expert_owner: torch.Tensor | None,
+        rank_of: torch.Tensor | None,
+    ) -> P2pAll2AllPendingPlan:
+        """``begin_plan`` with tokens as one kernel (VLLM_P2P_PLAN_FUSED)."""
+        kernel = self._plan_kernel
+        assert kernel is not None
+        owner = None
+        if rank_of is not None:
+            src, mode = rank_of, kernel.MODE_RANK
+        else:
+            src, owner = topk_ids, expert_owner
+            if owner is None:
+                owner = self._expert_owner
+            mode = kernel.MODE_DIV if owner is None else kernel.MODE_OWNER
+        num_tokens = topk_ids.shape[0]
+        size = self.world_size * num_tokens
+        # One allocation: _make_plan's record_stream on order covers perm.
+        buf = torch.empty((2, size), dtype=torch.int64, device=self.device)
+        kernel.plan(
+            src,
+            owner,
+            mode,
+            self.num_local_experts,
+            self.world_size,
+            self._count_buf(slot)[0],
+            buf[0],
+            buf[1],
+        )
+        return P2pAll2AllPendingPlan(
+            slot=slot, num_tokens=num_tokens, order=buf[0], perm=buf[1]
+        )
 
     def exchange_counts(self, pending: P2pAll2AllPendingPlan) -> None:
         """Exchange per-destination counts (collective, on the current stream)."""
@@ -355,11 +407,12 @@ class P2pAll2AllEngine:
             # compute stream under dual batch overlap) and is read here on the
             # current one; keep its memory from being reused before that read.
             pending.order.record_stream(stream)
-        perm = (
-            pending.order[:num_send] % num_tokens
-            if num_tokens > 0
-            else self._empty_order
-        )
+        if num_tokens == 0:
+            perm = self._empty_order
+        elif pending.perm is not None:
+            perm = pending.perm[:num_send]
+        else:
+            perm = pending.order[:num_send] % num_tokens
         seq = self.next_plan_seq()
         plan = P2pAll2AllPlan(
             slot=pending.slot,
