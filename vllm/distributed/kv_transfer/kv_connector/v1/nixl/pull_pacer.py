@@ -175,7 +175,13 @@ at its pieces when partial sums arrive and while it waits, so:
   counts as taken past the room (for the next ``T_rest``). A time seen right
   after the window's KV ended may have been pushed back by it: its sample is
   then no more than the window's expected time, so that the estimate settles
-  on the median.
+  on the median. ``QUIET=<steps>`` takes a time only from a window with no
+  KV on the link: no piece posted in it (the next window's first piece
+  included) and none in flight or predicted to be at its start (the KV
+  pushes partial sums back in ways the cap above does not see, and the
+  median then climbs with the KV the windows carry); a time is kept that
+  many steps, so that while KV comes in at every step the window falls back
+  to the Attention's own time rather than to old times.
 * At every look it posts what still fits before the window ends: (end -
   max(now + ``alpha``, the predicted end of the KV in flight)) x ``B``, within
   the window's amount, the quota and the step's ``K``; a piece in flight is
@@ -306,6 +312,9 @@ class PacerConfig:
       ends (see the module docstring).
     * ``VLLM_NIXL_KV_PULL_PACE_B_CAP`` (0, with ``FILL``): 1 keeps the
       measured ``B`` at most ``GBPS`` (see the module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_QUIET`` (0, with ``FILL``): > 0 times a
+      window only when it had no KV on the link, and keeps a time that many
+      steps (see the module docstring).
     """
 
     def __init__(
@@ -352,6 +361,7 @@ class PacerConfig:
         switch_us: float = 0.0,
         deadline_tpots: float = 0.0,
         b_cap: bool = False,
+        quiet: int = 0,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -419,6 +429,10 @@ class PacerConfig:
             )
         if b_cap and not fill:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_B_CAP=1 needs FILL=1")
+        if quiet < 0 or (quiet and not fill):
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_QUIET must be >= 0, and > 0 needs FILL=1"
+            )
         self.report: tuple[str, int] | None = None
         if report:
             host, _, port = report.rpartition(":")
@@ -475,6 +489,9 @@ class PacerConfig:
         self.deadline_tpots = deadline_tpots
         # B_CAP: FILL's measured B is at most GBPS.
         self.b_cap = b_cap
+        # QUIET: FILL times a window only when it had no KV on the link, and
+        # keeps a time that many steps (0: off).
+        self.quiet = quiet
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
@@ -550,6 +567,7 @@ class PacerConfig:
             switch_us=_env_float(prefix + "SWITCH_US", 0.0),
             deadline_tpots=_env_float(prefix + "DEADLINE_TPOTS", 0.0),
             b_cap=os.environ.get(prefix + "B_CAP", "0") != "0",
+            quiet=int(_env_float(prefix + "QUIET", 0.0)),
         )
 
 
@@ -1027,6 +1045,19 @@ class PullPacer:
         self._alpha_now = 0.0
         self._intervals: dict[int, deque[float]] = {}
         self._window_extra: float = 0
+        # QUIET: at the window's start, the pieces posted so far and the
+        # predicted end of the KV in flight; the last look that saw a piece
+        # in flight; the steps (FILL's count) the times were taken in. Per
+        # step: the windows opened inside the step, those without two times
+        # of their receive, the times QUIET left out.
+        self._step_no = 0
+        self._interval_steps: dict[int, deque[int]] = {}
+        self._win_pieces = 0
+        self._win_q_end = 0.0
+        self._kv_seen = 0.0
+        self.windows_step = 0
+        self.window_fallback_step = 0
+        self.quiet_skip_step = 0
         self.b_sample_count = 0
         self.b_sample_step = 0
         self.alpha_sample_count = 0
@@ -1399,6 +1430,17 @@ class PullPacer:
         if self._fill:
             self.on_time_step = 0
             self.b_sample_step = 0
+            self.windows_step = 0
+            self.window_fallback_step = 0
+            self.quiet_skip_step = 0
+            self._step_no += 1
+            if self.cfg.quiet:
+                oldest = self._step_no - self.cfg.quiet
+                for i, steps in self._interval_steps.items():
+                    times = self._intervals[i]
+                    while steps and steps[0] <= oldest:
+                        steps.popleft()
+                        times.popleft()
             self._gap_left = 0.0
             self._due_set = False
             if self._reads:
@@ -1878,8 +1920,20 @@ class PullPacer:
             pushed = kv_end + inbound_bytes / self.rate + self.cfg.margin_s >= now
             if est is not None and pushed:
                 seen = min(seen, est)
-            times = self._intervals.setdefault(self._gap_i, deque(maxlen=8))
-            times.append(seen)
+            if not self.cfg.quiet or (
+                self.pieces == self._win_pieces
+                and self._win_q_end <= self._gap_t
+                and self._kv_seen < self._gap_t
+            ):
+                times = self._intervals.setdefault(self._gap_i, deque(maxlen=8))
+                times.append(seen)
+                if self.cfg.quiet:
+                    steps = self._interval_steps.setdefault(
+                        self._gap_i, deque(maxlen=8)
+                    )
+                    steps.append(self._step_no)
+            else:
+                self.quiet_skip_step += 1
             waits = self._slot_wait.setdefault(self._gap_i, deque(maxlen=8))
             waits.append(waited or 0.0)
         if self._fill:
@@ -1889,6 +1943,9 @@ class PullPacer:
         self._gap_t = now
         self._gap_i += 1
         self._stage_posts = 0
+        if self._fill:
+            self._win_pieces = self.pieces
+            self._win_q_end = self._q_end
         self._inbound = float(inbound_bytes)
         self._waiting = False
         self._quota = None
@@ -2124,6 +2181,8 @@ class PullPacer:
             else:
                 unseen = True
         self._flying = still
+        if still:
+            self._kv_seen = now
         if on_time:
             self.on_time_step += len(on_time)
             b = self.rate
@@ -2201,6 +2260,9 @@ class PullPacer:
         times = self._intervals.get(self._gap_i)
         room = 0.0
         idle = None
+        self.windows_step += 1
+        if times is None or len(times) < 2:
+            self.window_fallback_step += 1
         if times is not None and len(times) >= 2:
             # The link is idle until these partial sums' successor comes in;
             # the window ends MARGIN_US before that. Only what goes past the
@@ -2245,6 +2307,9 @@ class PullPacer:
             medians.append(_quantile(times, 0.5))
         room = 0.0
         idle = None
+        self.windows_step += 1
+        if len(medians) < span:
+            self.window_fallback_step += 1
         if len(medians) == span:
             self._window_est = medians[0]
             idle = sum(medians) - span * self._inbound / b

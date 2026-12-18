@@ -241,8 +241,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # The receive cost fixes, on a line of their own so that the
                 # start line above keeps its end (the launcher anchors it).
                 logger.info(
-                    "Paced KV pull two_slo fixes: b_cap=%s steplog=%s",
+                    "Paced KV pull two_slo fixes: b_cap=%s quiet=%d steplog=%s",
                     pace.b_cap,
+                    pace.quiet,
                     _KV_STEPLOG,
                 )
 
@@ -355,6 +356,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pacer.alpha_sample_count,
                     int(pacer.b_measured),
                     pacer.b_sample_step,
+                )
+                log.note(
+                    60,
+                    pacer.windows_step,
+                    pacer.window_fallback_step,
+                    pacer.quiet_skip_step,
                 )
             if pacer.cfg.thread or pacer.cfg.ahead or pacer.cfg.end_wait:
                 log.note(

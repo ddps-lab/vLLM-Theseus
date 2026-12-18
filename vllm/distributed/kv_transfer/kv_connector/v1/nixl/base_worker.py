@@ -140,6 +140,10 @@ logger = init_logger(__name__)
 #            pieces AHEAD posted in the step
 #   kind 45 (FILL): a = alpha samples taken so far, b = 1 when B is measured
 #            (0: GBPS), c = B samples taken in the step
+#   kind 60 (FILL): a = the windows opened at a receive inside the step, b =
+#            those whose receive had fewer than two times (the window's room
+#            then comes from the Attention's own time), c = the step's
+#            window times QUIET left out
 #   kind 46 (FIX, at the step's start): a = the KV the step takes without
 #            making T_rest longer, b = the most it takes within the step
 #            target, c = the time between steps in use (us, median)
