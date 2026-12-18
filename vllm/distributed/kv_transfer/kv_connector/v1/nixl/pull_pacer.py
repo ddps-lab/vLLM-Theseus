@@ -176,6 +176,13 @@ every receive with FILL) come from a running sum, kept as reads are queued,
 posted and dropped, in place of a sum over the queue at every read; the
 same bytes, in a time that does not grow with the queue.
 
+``DONE_SKIP=1`` (two_slo, Plan 22): once a post finds that no piece of the
+first read fits in what is left of the step's ``K``, FILL's windows up to
+the step's last receive are not worked out (the room, the share, the pieces):
+every post of the step is capped by that ``K``, so they would post nothing
+until the step ends or the queue changes (``add``, ``drop``). Such a window
+keeps its estimate of the time to the next receive and its counts.
+
 ``LINK_MARGIN=<f_link>`` (0 < f_link <= 1, default 1; below 1 with ``two_slo``
 and ``COST=1`` or ``FIX=1``): the rules' link side counts ``f_link x B``, so a
 step takes ``K`` with ``D + K <= f_link x T(K) x B``: the room ``T_rest x
@@ -440,6 +447,9 @@ class PacerConfig:
       docstring).
     * ``VLLM_NIXL_KV_PULL_PACE_WAITING_SUM`` (0): 1 reads the bytes waiting
       from a running sum (see the module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_DONE_SKIP`` (0, two_slo): 1 skips FILL's
+      windows once nothing more fits in the step's ``K`` (see the module
+      docstring).
     * ``VLLM_NIXL_KV_PULL_PACE_LINK_MARGIN`` (1.0; below 1 with ``two_slo``
       and ``COST`` or ``FIX``): the share ``f_link`` of ``B`` the rules'
       link side counts (see the module docstring).
@@ -489,6 +499,7 @@ class PacerConfig:
         cost_fixed: bool = False,
         fill_cap: bool = False,
         waiting_sum: bool = False,
+        done_skip: bool = False,
         link_margin: float = 1.0,
         post_every: int = 1,
         postlog: bool = False,
@@ -571,6 +582,10 @@ class PacerConfig:
         if fill_cap and policy != "two_slo":
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_FILL_CAP=1 needs the two_slo policy"
+            )
+        if done_skip and policy != "two_slo":
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_DONE_SKIP=1 needs the two_slo policy"
             )
         if cost_window < _FIT_SAMPLES_MIN:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_WINDOW must be >= 8")
@@ -669,6 +684,8 @@ class PacerConfig:
         self.fill_cap = fill_cap
         # WAITING_SUM: the bytes waiting from a running sum.
         self.waiting_sum = waiting_sum
+        # DONE_SKIP: no FILL window once nothing more fits in the step's K.
+        self.done_skip = done_skip
         # LINK_MARGIN: the share of B the rules' link side counts.
         self.link_margin = link_margin
         # POST_EVERY: FILL posts at every that many receives of a step (and
@@ -770,6 +787,7 @@ class PacerConfig:
             cost_fixed=os.environ.get(prefix + "COST_FIXED", "0") != "0",
             fill_cap=os.environ.get(prefix + "FILL_CAP", "0") != "0",
             waiting_sum=os.environ.get(prefix + "WAITING_SUM", "0") != "0",
+            done_skip=os.environ.get(prefix + "DONE_SKIP", "0") != "0",
             link_margin=_env_float(prefix + "LINK_MARGIN", 1.0),
             post_every=int(_env_float(prefix + "POST_EVERY", 1)),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
@@ -1381,6 +1399,8 @@ class PullPacer:
         self._reads: deque[PendingRead] = deque()
         # WAITING_SUM: the remaining bytes of the reads in the queue.
         self._waiting_sum = 0
+        # DONE_SKIP: no piece of the first read fits in the step's K left.
+        self._k_stuck = False
         self._age: dict[str, int] = {}
         self._flying: list[Any] = []
         self._flying_small = False
@@ -1649,6 +1669,7 @@ class PullPacer:
         else:
             self._reads.append(read)
         self._waiting_sum += read.remaining_bytes
+        self._k_stuck = False
         self._age.setdefault(read.request_id, 0)
         total = self._totals.get(read.request_id, 0) + read.total_bytes
         self._totals[read.request_id] = total
@@ -1683,6 +1704,7 @@ class PullPacer:
             r.remaining_bytes for r in self._reads if r.request_id == request_id
         )
         self._reads = deque(r for r in self._reads if r.request_id != request_id)
+        self._k_stuck = False
         self._age.pop(request_id, None)
         self._totals.pop(request_id, None)
         self._deadline.pop(request_id, None)
@@ -1693,6 +1715,7 @@ class PullPacer:
         self._thread_stop = True
         self._reads.clear()
         self._waiting_sum = 0
+        self._k_stuck = False
         self._age.clear()
         self._totals.clear()
         self._flying.clear()
@@ -2164,6 +2187,7 @@ class PullPacer:
             self._extra_left = self._extra_at_begin = extra
             self._extra_plan_left = extra
             self._k_left = cap
+            self._k_stuck = False
             if rule == 4:
                 self.conflicts += 1
             if cfg.late_back and late and len(late) < len(left_bytes):
@@ -2872,6 +2896,18 @@ class PullPacer:
             ahead = self._pre_handle
             if any(h is not ahead for h in self._flying):
                 self.late += 1
+        if self._k_stuck and not last and every <= 1:
+            # DONE_SKIP: the window would post nothing (module docstring).
+            self.windows_step += 1
+            times = self._intervals.get(self._gap_i)
+            if times is not None and len(times) >= 2:
+                self._window_est = _quantile(times, 0.5)
+            else:
+                self.window_fallback_step += 1
+            self._pre_bytes, self._pre_handle = 0, None
+            self._gap_left = self._gap_room_left = 0.0
+            self._due_set = False
+            return
         b = self.rate
         if every > 1 and not last and self._gaps_per_step:
             self._fill_span(now, every)
@@ -3326,9 +3362,17 @@ class PullPacer:
 
     def _post_body(self, budget: float, capped: bool) -> int:
         room, self._piece_room = self._piece_room, None
-        if self._acting and capped:
+        # DONE_SKIP: whether the step's K left is what caps this post.
+        by_k = False
+        if not capped:
+            # A post past K (flush) moves the queue on.
+            self._k_stuck = False
+        elif self._acting:
+            by_k = self.cfg.done_skip and self._k_left <= budget
             budget = min(budget, self._k_left)
         if not self._reads or budget <= 0:
+            if by_k and self._reads:
+                self._k_stuck = True
             return 0
         posted = 0
         while self._reads and budget > posted:
@@ -3341,6 +3385,9 @@ class PullPacer:
             else:
                 handle, nbytes = read.post(int(min(budget - posted, 2**62)))
             if nbytes <= 0:
+                if by_k and read.remaining_bytes > 0:
+                    # Not even a piece of the read fits in the K left.
+                    self._k_stuck = True
                 break
             self._waiting_sum -= nbytes
             if handle is not None:
