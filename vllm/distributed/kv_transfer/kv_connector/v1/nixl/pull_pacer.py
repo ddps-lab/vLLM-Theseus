@@ -171,6 +171,11 @@ most ``K`` within the target step, what rules 3 and 4 take), at least
 ``K_need``, in place of ``K_need``. A step that takes KV pays its fixed time
 once, so the KV comes in fewer steps; no step goes past the target.
 
+``WAITING_SUM=1`` (Plan 22): the bytes waiting (``waiting_bytes``, read at
+every receive with FILL) come from a running sum, kept as reads are queued,
+posted and dropped, in place of a sum over the queue at every read; the
+same bytes, in a time that does not grow with the queue.
+
 ``LINK_MARGIN=<f_link>`` (0 < f_link <= 1, default 1; below 1 with ``two_slo``
 and ``COST=1`` or ``FIX=1``): the rules' link side counts ``f_link x B``, so a
 step takes ``K`` with ``D + K <= f_link x T(K) x B``: the room ``T_rest x
@@ -433,6 +438,8 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_FILL_CAP`` (0, two_slo): 1 has rule 2 take
       what waits up to the cap, at least ``K_need`` (see the module
       docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_WAITING_SUM`` (0): 1 reads the bytes waiting
+      from a running sum (see the module docstring).
     * ``VLLM_NIXL_KV_PULL_PACE_LINK_MARGIN`` (1.0; below 1 with ``two_slo``
       and ``COST`` or ``FIX``): the share ``f_link`` of ``B`` the rules'
       link side counts (see the module docstring).
@@ -481,6 +488,7 @@ class PacerConfig:
         cost_min_stages: int = 64,
         cost_fixed: bool = False,
         fill_cap: bool = False,
+        waiting_sum: bool = False,
         link_margin: float = 1.0,
         post_every: int = 1,
         postlog: bool = False,
@@ -659,6 +667,8 @@ class PacerConfig:
         self.cost_fixed = cost_fixed
         # FILL_CAP: rule 2 takes what waits up to the cap (at least K_need).
         self.fill_cap = fill_cap
+        # WAITING_SUM: the bytes waiting from a running sum.
+        self.waiting_sum = waiting_sum
         # LINK_MARGIN: the share of B the rules' link side counts.
         self.link_margin = link_margin
         # POST_EVERY: FILL posts at every that many receives of a step (and
@@ -759,6 +769,7 @@ class PacerConfig:
             cost_min_stages=int(_env_float(prefix + "COST_MIN_STAGES", 64)),
             cost_fixed=os.environ.get(prefix + "COST_FIXED", "0") != "0",
             fill_cap=os.environ.get(prefix + "FILL_CAP", "0") != "0",
+            waiting_sum=os.environ.get(prefix + "WAITING_SUM", "0") != "0",
             link_margin=_env_float(prefix + "LINK_MARGIN", 1.0),
             post_every=int(_env_float(prefix + "POST_EVERY", 1)),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
@@ -1368,6 +1379,8 @@ class PullPacer:
         self._clock = clock
         self._wall = wall_clock
         self._reads: deque[PendingRead] = deque()
+        # WAITING_SUM: the remaining bytes of the reads in the queue.
+        self._waiting_sum = 0
         self._age: dict[str, int] = {}
         self._flying: list[Any] = []
         self._flying_small = False
@@ -1635,6 +1648,7 @@ class PullPacer:
             self._add_by_deadline(read)
         else:
             self._reads.append(read)
+        self._waiting_sum += read.remaining_bytes
         self._age.setdefault(read.request_id, 0)
         total = self._totals.get(read.request_id, 0) + read.total_bytes
         self._totals[read.request_id] = total
@@ -1665,6 +1679,9 @@ class PullPacer:
 
     @_locked
     def drop(self, request_id: str) -> None:
+        self._waiting_sum -= sum(
+            r.remaining_bytes for r in self._reads if r.request_id == request_id
+        )
         self._reads = deque(r for r in self._reads if r.request_id != request_id)
         self._age.pop(request_id, None)
         self._totals.pop(request_id, None)
@@ -1675,6 +1692,7 @@ class PullPacer:
     def clear(self) -> None:
         self._thread_stop = True
         self._reads.clear()
+        self._waiting_sum = 0
         self._age.clear()
         self._totals.clear()
         self._flying.clear()
@@ -1711,6 +1729,8 @@ class PullPacer:
 
     @property
     def waiting_bytes(self) -> int:
+        if self.cfg.waiting_sum:
+            return self._waiting_sum
         return sum(r.remaining_bytes for r in self._reads)
 
     @property
@@ -3322,6 +3342,7 @@ class PullPacer:
                 handle, nbytes = read.post(int(min(budget - posted, 2**62)))
             if nbytes <= 0:
                 break
+            self._waiting_sum -= nbytes
             if handle is not None:
                 if self._fill:
                     now = self._clock()
