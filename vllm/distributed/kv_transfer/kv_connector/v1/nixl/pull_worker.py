@@ -18,6 +18,7 @@ from vllm.distributed.device_communicators import link_pacer
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_pacer
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     _KV_HASHLOG_PATH,
+    _KV_READLOG_PATH,
     _KV_STEPLOG,
     _KV_WAITMARK,
     NixlBaseConnectorWorker,
@@ -48,6 +49,22 @@ _RECV_PREFIX = "VLLM_NIXL_KV_RECV"
 # Slack (seconds) subtracted from D's exported block-expiry deadline on the turn-2
 # readback, absorbing clock-offset error and read latency.
 _KV_BLOCKS_EXPIRY_SAFETY_MARGIN = 5.0
+
+
+# VLLM_NIXL_KV_RUNLOG=1 (with VLLM_NIXL_KV_READLOG; a measurement, unset:
+# nothing changes): kind 64 per paced READ, a = its descriptors, b = the runs
+# of them whose local and remote descriptor ids both go up by one (what one
+# larger descriptor per run would leave), c = the runs on the local side
+# alone. A run crossing from a region's last block to the next region's first
+# counts as one (rare; not told apart here).
+_KV_RUNLOG = bool(_KV_READLOG_PATH) and (
+    os.environ.get("VLLM_NIXL_KV_RUNLOG", "0") != "0"
+)
+
+
+def _id_runs(ids: np.ndarray) -> np.ndarray:
+    """Where a run of ids going up by one breaks (after each element)."""
+    return np.diff(ids.astype(np.int64)) != 1
 
 
 class _PacedRead:
@@ -96,6 +113,16 @@ class _PacedRead:
             # The request was failed and dropped; nothing more to post.
             self.remaining_bytes = 0
             return None, 0
+        if _KV_RUNLOG and (log := kv_readlog()) is not None:
+            local_breaks = _id_runs(args["local_ids"][start:end])
+            joint = local_breaks | _id_runs(args["remote_ids"][start:end])
+            log.read_note(
+                64,
+                handle,
+                end - start,
+                1 + int(np.count_nonzero(joint)),
+                1 + int(np.count_nonzero(local_breaks)),
+            )
         self._next = end
         self.remaining_bytes -= posted
         # The pacer asks about the piece with its request (_read_in_flight).
@@ -271,7 +298,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # start line above keeps its end (the launcher anchors it).
                 logger.info(
                     "Paced KV pull two_slo fixes: b_cap=%s quiet=%d check_due=%s "
-                    "post_thread=%s release_in_wait=%s steplog=%s waitmark=%s",
+                    "post_thread=%s release_in_wait=%s steplog=%s waitmark=%s "
+                    "runlog=%s",
                     pace.b_cap,
                     pace.quiet,
                     pace.check_due,
@@ -279,6 +307,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     _RELEASE_IN_WAIT,
                     _KV_STEPLOG,
                     _KV_WAITMARK,
+                    _KV_RUNLOG,
                 )
         # RELEASE_IN_WAIT: the READs seen complete (request, handle,
         # telemetry), not released yet, and the step's counts for kind 63.

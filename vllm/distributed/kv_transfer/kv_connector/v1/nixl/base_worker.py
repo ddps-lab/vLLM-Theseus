@@ -94,6 +94,8 @@ logger = init_logger(__name__)
 #   kind 1 (complete): a = bytes, b = transfer us, c = post us (NIXL telemetry);
 #                      the time is when get_finished saw it, at the end of a step
 #   kind 2 (failed)
+#   kind 64 (VLLM_NIXL_KV_RUNLOG, pull_worker.py): a READ's descriptors and
+#            runs of contiguous ones
 #   kind 63 (VLLM_NIXL_KV_RELEASE_IN_WAIT, at get_finished): a = the READs
 #            released in the step's waits, b = their wall ns, c = those seen
 #            complete and released in get_finished
