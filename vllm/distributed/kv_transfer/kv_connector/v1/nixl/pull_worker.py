@@ -232,9 +232,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         pull_pacer.set_recv_link(self._recv_link)
         if self._recv_link is not None:
             logger.info(
-                "KV pull inbound link limit: %.0f Mbit/s burst=%d B",
+                "KV pull inbound link limit: %.0f Mbit/s burst=%d B share=%s "
+                "queue_ms=%s",
                 self._recv_link.mbit,
                 self._recv_link.burst,
+                self._recv_link.share,
+                self._recv_link.queue_ns / 1e6,
             )
         # Paced pull (pull_pacer.py): off unless VLLM_NIXL_KV_PULL_PACE is set.
         self._pacer: pull_pacer.PullPacer | None = None
@@ -367,6 +370,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         try:
             state = self.nixl_wrapper.check_xfer_state(handle)
             held = self._arrivals.get(handle)
+            if held is not None and self._recv_link.share:
+                held = (held[0], held[1] + self._recv_link.shift_ns(*held))
             if state == "DONE" and held is not None and time.monotonic_ns() < held[1]:
                 return True
             if state == "DONE" and self._pacer is not None:
@@ -457,7 +462,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         held = self._arrivals.get(handle)
         if held is None:
             return False
-        if time.monotonic_ns() < held[1]:
+        due = held[1]
+        if self._recv_link.share:
+            due += self._recv_link.shift_ns(*held)
+        if time.monotonic_ns() < due:
             return True
         del self._arrivals[handle]
         return False
