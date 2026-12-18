@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
+import functools
 import os
 import sys
 import time
@@ -14,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_pacer
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     _KV_HASHLOG_PATH,
     _KV_STEPLOG,
+    _KV_WAITMARK,
     NixlBaseConnectorWorker,
     kv_readlog,
 )
@@ -187,6 +189,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if (pace := pull_pacer.PacerConfig.from_env()) is not None:
             self._pacer = pull_pacer.PullPacer(pace, self._read_in_flight)
             pull_pacer.set_active(self._pacer)
+            if _KV_WAITMARK and (log := kv_readlog()) is not None:
+                pull_pacer.set_wait_mark(functools.partial(log.note, 61))
             logger.info(
                 "Paced KV pull: policy=%s start=%.2f Gbps fixed=%d B ratio=%.3f/%d "
                 "margin=%.0f us wait_share=%.2f small=%d B late_steps=%d max_steps=%d "
@@ -241,10 +245,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # The receive cost fixes, on a line of their own so that the
                 # start line above keeps its end (the launcher anchors it).
                 logger.info(
-                    "Paced KV pull two_slo fixes: b_cap=%s quiet=%d steplog=%s",
+                    "Paced KV pull two_slo fixes: b_cap=%s quiet=%d steplog=%s "
+                    "waitmark=%s",
                     pace.b_cap,
                     pace.quiet,
                     _KV_STEPLOG,
+                    _KV_WAITMARK,
                 )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
@@ -382,6 +388,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if pacer is not None:
             pacer.clear()
             pull_pacer.set_active(None)
+            pull_pacer.set_wait_mark(None)
         super().shutdown()
 
     def _desc_nbytes(self, desc_ids: np.ndarray, block_size_ratio: float) -> np.ndarray:

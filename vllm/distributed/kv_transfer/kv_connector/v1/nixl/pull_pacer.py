@@ -2803,15 +2803,36 @@ def two_slo_decision() -> TwoSloDecision | None:
     return None
 
 
+# VLLM_NIXL_KV_WAITMARK (a measurement, see base_worker): at the step's first
+# wait, called with the wall-clock ns of on_inbound_wait's start, after
+# flush_gap and after on_wait (None: off).
+_wait_mark: Callable[[int, int, int], None] | None = None
+
+
+def set_wait_mark(mark: Callable[[int, int, int], None] | None) -> None:
+    global _wait_mark
+    _wait_mark = mark
+
+
 def on_inbound_wait() -> None:
     """Its computation is over; it starts waiting for the next receive."""
     if _active is not None:
+        first = (
+            _wait_mark is not None
+            and _active._gap_i == 0
+            and _active._mark_wait is None
+        )
+        w0 = w1 = time.time_ns() if first else 0
         if _active._yield:
             # on_wait handles the receives noted before it first.
             _active.on_wait()
         else:
             _active.flush_gap()
+            if first:
+                w1 = time.time_ns()
             _active.on_wait()
+        if first and _wait_mark is not None:
+            _wait_mark(w0, w1, time.time_ns())
 
 
 def on_inbound_poll() -> None:

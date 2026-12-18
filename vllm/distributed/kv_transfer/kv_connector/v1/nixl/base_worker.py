@@ -171,6 +171,14 @@ _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
 _KV_STEPLOG = bool(_KV_READLOG_PATH) and (
     os.environ.get("VLLM_NIXL_KV_STEPLOG", "0") != "0"
 )
+# VLLM_NIXL_KV_WAITMARK=1 (with VLLM_NIXL_KV_READLOG and the paced pull; a
+# measurement, unset: nothing changes) adds, at the step's first wait for
+# partial sums, READ number -1:
+#   kind 61: a, b, c = wall-clock ns of on_inbound_wait's start, after its
+#            flush_gap (a with GAP_AFTER=yield) and after its on_wait
+_KV_WAITMARK = bool(_KV_READLOG_PATH) and (
+    os.environ.get("VLLM_NIXL_KV_WAITMARK", "0") != "0"
+)
 _KV_READLOG_RECORD = struct.Struct("<qqqqqq")
 _KV_READLOG_FLUSH_BYTES = 1 << 16
 
