@@ -173,9 +173,10 @@ def _note_two_slo(
     cost: bool = False,
     time_lower: bool = False,
     cost_posted: bool = False,
+    cost_fixed: bool = False,
 ) -> None:
     """two_slo: a step's decision as kinds 30 to 39 (and 46 with FIX, 55 with
-    COST, 67 with TIME_LOWER)."""
+    COST, 67 with TIME_LOWER, 68 with COST_FIXED)."""
     t_attn, t_ffn, t_dispatch, t_combine = (int(v * 1e9) for v in d.terms)
     a_0, a_tok, a_ctx = d.coef_attn
     f_0, f_exp, f_tok = d.coef_ffn
@@ -204,6 +205,8 @@ def _note_two_slo(
         log.note(55, first, int(c_rx * 1e12), mark)
     if time_lower:
         log.note(67, d.time_bytes_want, d.time_position, int(d.time_rest * 1e6))
+    if cost_fixed:
+        log.note(68, int(d.fixed_gamma0 * 1e9), d.fixed_samples, d.fixed_ns)
 
 
 # VLLM_NIXL_KV_POST_THREAD=1 (with the paced pull; unset: unchanged): a READ
@@ -317,7 +320,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "post_thread=%s release_in_wait=%s steplog=%s waitmark=%s "
                     "runlog=%s combine_est=%s tpot_margin=%s ffn_gbps=%s "
                     "time_lower=%s cost_posted=%s cost_window=%d link_margin=%s "
-                    "cost_form=%s cost_min_stages=%d",
+                    "cost_form=%s cost_min_stages=%d cost_fixed=%s",
                     pace.b_cap,
                     pace.quiet,
                     pace.check_due,
@@ -335,6 +338,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.link_margin,
                     "outside_ratio" if pace.cost_posted else "-",
                     pace.cost_min_stages,
+                    pace.cost_fixed,
                 )
         # RELEASE_IN_WAIT: the READs seen complete (request, handle,
         # telemetry), not released yet, and the step's counts for kind 63.
@@ -701,6 +705,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     cfg.cost,
                     cfg.time_lower,
                     cfg.cost_posted,
+                    cfg.cost_fixed,
                 )
             if _KV_STEPLOG:
                 begin_ns = time.perf_counter_ns() - b0

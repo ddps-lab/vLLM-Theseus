@@ -157,6 +157,9 @@ logger = init_logger(__name__)
 #            which a small piece was held back; then one kind 66 per receive
 #            waited for: a = its predicted leaving time less the time seen
 #            (ns)
+#   kind 68 (COST_FIXED, at the step's start): a = gamma_0 in use (ns), b =
+#            the fit's samples, c = the pacer's time for the step before's
+#            sample and the fit (ns)
 #   kind 46 (FIX, at the step's start): a = the KV the step takes without
 #            making T_rest longer, b = the most it takes within the step
 #            target, c = the time between steps in use (us, median)

@@ -149,6 +149,23 @@ with that within the measured step, for the ``K`` the step posted (``min((last
 nothing taken off. The rules take ``K`` within ``TPOT_MARGIN x T_P`` (rule 0
 when ``T_rest`` is beyond it).
 
+``COST_FIXED=1`` (with ``COST_POSTED=1``, Plan 22): a step that takes KV costs
+the Attention host a fixed time ``gamma_0`` besides ``gamma`` per byte (the
+READs planned and posted at its start, their receives in its stages), both
+fitted per step. A step that posted no KV and had none arriving is a baseline
+of its cell (micro-batches, format position, tokens // 8): the last
+``_FIXED_CELL`` (16) of a cell, those of the last ``_FIXED_AGE`` (2048) steps
+counted. A step that posted ``K`` > 0 has ``extra``, its measured time less the
+median of its cell's baselines (with the cells a token bin on either side
+when fewer than ``_FIXED_NEAR`` (3)); ``gamma_0`` and ``gamma``, at least 0,
+come from least squares of ``extra`` against ``K`` over the last
+``_FIXED_WINDOW`` (256) such steps, every ``_FIXED_EVERY`` (4) steps. With
+fewer than ``_FIXED_MIN`` (32), both keep their values (``gamma_0`` 0 and
+COST_POSTED's ``gamma`` until the first fit). A step that takes ``K`` > 0
+takes ``max(r x layers x t_attn + gamma_0 + gamma x K, ...)``: the ratio's
+candidate leaves ``gamma_0`` out as well, and the rules' CPU side counts it
+for any ``K`` > 0.
+
 ``LINK_MARGIN=<f_link>`` (0 < f_link <= 1, default 1; below 1 with ``two_slo``
 and ``COST=1`` or ``FIX=1``): the rules' link side counts ``f_link x B``, so a
 step takes ``K`` with ``D + K <= f_link x T(K) x B``: the room ``T_rest x
@@ -405,6 +422,9 @@ class PacerConfig:
       last ``..._COST_WINDOW`` (1024) stages, kept while fewer than
       ``..._COST_MIN_STAGES`` (64) of them posted KV, and adds it to the step
       outside the ratio (see the module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_COST_FIXED`` (0, with ``COST_POSTED``): 1 fits
+      a fixed cost of a step that takes KV with the cost per byte, per step
+      against the steps without KV (see the module docstring).
     * ``VLLM_NIXL_KV_PULL_PACE_LINK_MARGIN`` (1.0; below 1 with ``two_slo``
       and ``COST`` or ``FIX``): the share ``f_link`` of ``B`` the rules'
       link side counts (see the module docstring).
@@ -451,6 +471,7 @@ class PacerConfig:
         cost_posted: bool = False,
         cost_window: int = 1024,
         cost_min_stages: int = 64,
+        cost_fixed: bool = False,
         link_margin: float = 1.0,
         post_every: int = 1,
         postlog: bool = False,
@@ -525,6 +546,10 @@ class PacerConfig:
         if cost_posted and not (cost and b_fixed):
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_COST_POSTED=1 needs COST=1 and B_FIXED=1"
+            )
+        if cost_fixed and not cost_posted:
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_COST_FIXED=1 needs COST_POSTED=1"
             )
         if cost_window < _FIT_SAMPLES_MIN:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_WINDOW must be >= 8")
@@ -617,6 +642,8 @@ class PacerConfig:
         self.cost_window = cost_window
         # ... kept while fewer of the window's stages than this posted KV.
         self.cost_min_stages = cost_min_stages
+        # COST_FIXED: a fixed cost of a step that takes KV, fitted per step.
+        self.cost_fixed = cost_fixed
         # LINK_MARGIN: the share of B the rules' link side counts.
         self.link_margin = link_margin
         # POST_EVERY: FILL posts at every that many receives of a step (and
@@ -715,6 +742,7 @@ class PacerConfig:
             cost_posted=os.environ.get(prefix + "COST_POSTED", "0") != "0",
             cost_window=int(_env_float(prefix + "COST_WINDOW", 1024)),
             cost_min_stages=int(_env_float(prefix + "COST_MIN_STAGES", 64)),
+            cost_fixed=os.environ.get(prefix + "COST_FIXED", "0") != "0",
             link_margin=_env_float(prefix + "LINK_MARGIN", 1.0),
             post_every=int(_env_float(prefix + "POST_EVERY", 1)),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
@@ -775,6 +803,15 @@ _FIT_SPREAD = 0.01
 _COST_PRIOR = 32.0
 _COST_MERGE = 0.9
 _FIT_TOGETHER = 0.999
+# COST_FIXED: the baselines kept per cell and the steps they count for, the
+# baselines a step's extra needs, the steps fitted, how often, and how many
+# the fit needs.
+_FIXED_CELL = 16
+_FIXED_AGE = 2048
+_FIXED_NEAR = 3
+_FIXED_WINDOW = 256
+_FIXED_EVERY = 4
+_FIXED_MIN = 32
 
 
 def _close(a: float, b: float) -> bool:
@@ -915,6 +952,95 @@ class _CostSlope:
         k = _COST_PRIOR / n
         c = (v_xy + k * v_xx * start) / ((1 + k) * v_xx)
         self.coef = (0.0, max(c, 0.0))
+        return self.coef
+
+
+class _FixedCost:
+    """two_slo with COST_FIXED: ``gamma_0`` (s) and ``gamma`` (s per byte) of
+    ``extra = gamma_0 + gamma x K`` over the steps that posted ``K`` > 0, the
+    extra against the baselines of the step's cell (see the module
+    docstring). Running sums, summed anew every ``_FIXED_WINDOW`` samples."""
+
+    def __init__(self) -> None:
+        self._cells: dict[tuple[int, int, int], deque[tuple[int, float]]] = {}
+        self.samples: deque[tuple[float, float]] = deque()
+        # The sums of x, y, x x, x y over the samples.
+        self._sums = [0.0] * 4
+        self._added = 0
+        # (gamma_0, gamma) since the first fit (None: none yet).
+        self.coef: tuple[float, float] | None = None
+
+    def add_free(self, cell: tuple[int, int, int], step: int, t: float) -> None:
+        """A step without KV of ``cell`` took ``t``."""
+        kept = self._cells.get(cell)
+        if kept is None:
+            kept = self._cells[cell] = deque(maxlen=_FIXED_CELL)
+        kept.append((step, t))
+
+    def baseline(self, cell: tuple[int, int, int], step: int) -> float | None:
+        """The median baseline of ``cell`` at ``step`` (None: too few)."""
+        oldest = step - _FIXED_AGE
+        cells = self._cells
+        times = [t for s, t in cells.get(cell, ()) if s > oldest]
+        if len(times) < _FIXED_NEAR:
+            m, position, tokens = cell
+            for near in ((m, position, tokens - 1), (m, position, tokens + 1)):
+                times += [t for s, t in cells.get(near, ()) if s > oldest]
+            if len(times) < _FIXED_NEAR:
+                return None
+        times.sort()
+        mid = len(times) // 2
+        return times[mid] if len(times) % 2 else 0.5 * (times[mid - 1] + times[mid])
+
+    def add_kv(
+        self, cell: tuple[int, int, int], step: int, kv: float, t: float
+    ) -> bool:
+        """A step of ``cell`` that posted ``kv`` bytes took ``t``; whether it
+        became a sample."""
+        base = self.baseline(cell, step)
+        if base is None:
+            return False
+        x, y = kv, t - base
+        samples, sums = self.samples, self._sums
+        samples.append((x, y))
+        sums[0] += x
+        sums[1] += y
+        sums[2] += x * x
+        sums[3] += x * y
+        if len(samples) > _FIXED_WINDOW:
+            o_x, o_y = samples.popleft()
+            sums[0] -= o_x
+            sums[1] -= o_y
+            sums[2] -= o_x * o_x
+            sums[3] -= o_x * o_y
+        self._added += 1
+        if self._added >= _FIXED_WINDOW:
+            self._added = 0
+            self._sums = [
+                sum(s_x for s_x, _ in samples),
+                sum(s_y for _, s_y in samples),
+                sum(s_x * s_x for s_x, _ in samples),
+                sum(s_x * s_y for s_x, s_y in samples),
+            ]
+        return True
+
+    def solve(self) -> tuple[float, float] | None:
+        """``(gamma_0, gamma)``, at least 0; kept with fewer than
+        ``_FIXED_MIN`` samples or with ``K`` all the same."""
+        n = len(self.samples)
+        if n < _FIXED_MIN:
+            return self.coef
+        s_x, s_y, s_xx, s_xy = self._sums
+        v_xx = s_xx - s_x * s_x / n
+        if v_xx <= 0:
+            return self.coef
+        gamma = (s_xy - s_x * s_y / n) / v_xx
+        gamma_0 = (s_y - gamma * s_x) / n
+        if gamma < 0:
+            gamma_0, gamma = max(s_y / n, 0.0), 0.0
+        elif gamma_0 < 0:
+            gamma_0, gamma = 0.0, max(s_xy / s_xx, 0.0) if s_xx > 0 else 0.0
+        self.coef = (gamma_0, gamma)
         return self.coef
 
 
@@ -1070,6 +1196,11 @@ class TwoSloDecision:
     # that posted KV (below COST_MIN_STAGES the cost kept its value).
     cost_clean: int = 0
     cost_kv_stages: int = 0
+    # COST_FIXED: gamma_0 in use (s), the fit's samples, and the pacer's time
+    # for the step before's sample and the fit (ns).
+    fixed_gamma0: float = 0.0
+    fixed_samples: int = 0
+    fixed_ns: int = 0
     # TIME_LOWER: the position the bytes wanted, the one T_rest(p) wants and
     # its T_rest(p).
     time_bytes_want: int = 0
@@ -1446,6 +1577,12 @@ class PullPacer:
         self._cost_coef = (config.cost_post_s, config.cost_rx_s_per_byte)
         if isinstance(self._cost_fit, _CostSlope):
             self._cost_coef = self._cost_fit.coef
+        # COST_FIXED: the fit, gamma_0 in use (0 without), the cell of the
+        # step in progress and the steps counted.
+        self._fixed = _FixedCost() if self._cost_posted and config.cost_fixed else None
+        self._gamma0 = 0.0
+        self._fixed_cell: tuple[int, int, int] | None = None
+        self._fixed_steps = 0
         self._arrivals: deque[tuple[float, float, int]] = deque()
         self._stage_posts = 0
         self._step_posts = 0
@@ -1665,17 +1802,21 @@ class PullPacer:
                     # outside the ratio), nothing taken off.
                     posted = self._fix_prev_posted
                     c = self._cost_coef[1]
-                    self._last_adjusted = max(last - c * posted, 1e-6)
+                    # COST_FIXED: and gamma_0 once for a step that posted.
+                    g_0 = self._gamma0 if posted else 0.0
+                    self._last_adjusted = max(last - c * posted - g_0, 1e-6)
                     if self._cost_prev is not None:
                         attn, other, link = self._cost_prev
                         rest = max(other, link + posted / self.rate)
                         cands = []
                         if attn > 0:
-                            cands.append(max(last - c * posted, 1e-6) / attn)
+                            cands.append(max(last - c * posted - g_0, 1e-6) / attn)
                         if rest > 0:
                             cands.append(last / rest)
                         if cands:
                             self._ratios2.append(min(cands))
+                    if self._fixed is not None:
+                        self._fixed_sample(now, last, posted)
                 elif self._cost:
                     # COST: the step computed with the posts and the KV it
                     # took (the Attention host's time for them).
@@ -1717,6 +1858,10 @@ class PullPacer:
             while arrivals and arrivals[0][1] <= now:
                 arrivals.popleft()
             self._cost_coef = self._cost_fit.solve(self._post_bytes())
+            if self._fixed is not None and self._fixed.coef is not None:
+                # COST_FIXED: the per-step fit in place of the stages' slope.
+                self._gamma0, gamma = self._fixed.coef
+                self._cost_coef = (0.0, gamma)
             self.decision2.cost_clean = self._step_clean
             if isinstance(self._cost_fit, _CostSlope):
                 self.decision2.cost_kv_stages = self._cost_fit.kv_stages
@@ -1954,6 +2099,10 @@ class PullPacer:
         d.m = len(inputs[0]) if inputs is not None else 0
         d.layers = self._layers
         d.tokens = -1 if tokens is None else tokens
+        if self._fixed is not None:
+            self._fixed_cell = (d.m, position, d.tokens // 8)
+            d.fixed_gamma0 = self._gamma0
+            d.fixed_samples = len(self._fixed.samples)
         d.terms, d.round, d.ratio = terms, round_term, ratio
         if self._ce and d.m and terms[1] > 0:
             # COMBINE_EST: without FFN samples, the FFN term's micro-batch.
@@ -1985,6 +2134,26 @@ class PullPacer:
                     [r for r in self._reads if r.request_id not in late]
                     + [r for r in self._reads if r.request_id in late]
                 )
+
+    def _fixed_sample(self, now: float, last: float, posted: int) -> None:
+        """COST_FIXED: the step that ended (``last`` long, ``posted`` KV
+        bytes) as a baseline of its cell or a sample, and the fit every
+        ``_FIXED_EVERY`` steps."""
+        t0 = time.perf_counter_ns()
+        fixed, cell = self._fixed, self._fixed_cell
+        assert fixed is not None
+        self._fixed_steps += 1
+        step = self._fixed_steps
+        if cell is not None:
+            if posted:
+                fixed.add_kv(cell, step, float(posted), last)
+            elif self._last_begin is not None and not self._arrived(
+                self._last_begin, now
+            ):
+                fixed.add_free(cell, step, last)
+        if step % _FIXED_EVERY == 0:
+            fixed.solve()
+        self.decision2.fixed_ns = time.perf_counter_ns() - t0
 
     def _post_bytes(self) -> float:
         """COST: a post's bytes, the mean of the last posts (before any:
@@ -2048,14 +2217,17 @@ class PullPacer:
         other = layers * max(terms[1:]) if len(terms) > 1 else 0.0
 
         outside = self._cost_posted
+        # COST_FIXED: once for any K > 0 (0 without).
+        g_0 = self._gamma0
 
         def cpu_cap(t: float) -> float:
             # The most KV with ratio x max(attn + c K, other) <= t
-            # (COST_POSTED: max(ratio x attn + c K, ratio x other) <= t).
+            # (COST_POSTED: max(ratio x attn + c K, ratio x other) <= t;
+            # COST_FIXED: with gamma_0 in the Attention side).
             if calc <= 0 or c <= 0:
                 return float("inf")
             if outside:
-                return max((t - r * attn) / c, 0.0)
+                return max((t - r * attn - g_0) / c, 0.0)
             return max((t / r - attn) / c, 0.0)
 
         def k_cap(t: float) -> float:
@@ -2083,7 +2255,7 @@ class PullPacer:
         if calc <= 0:
             t_cpu = t_rest
         elif outside:
-            t_cpu = max(r * attn + c * k, r * other)
+            t_cpu = max(r * attn + c * k + (g_0 if k > 0 else 0.0), r * other)
         else:
             t_cpu = r * max(attn + c * k, other)
         return rule, k, extra, cap, max(t_cpu, t_rest, (d_now + k) / b)
