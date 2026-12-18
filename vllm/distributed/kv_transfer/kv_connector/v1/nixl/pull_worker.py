@@ -172,6 +172,7 @@ def _note_two_slo(
     fix: bool = False,
     cost: bool = False,
     time_lower: bool = False,
+    cost_posted: bool = False,
 ) -> None:
     """two_slo: a step's decision as kinds 30 to 39 (and 46 with FIX, 55 with
     COST, 67 with TIME_LOWER)."""
@@ -191,10 +192,13 @@ def _note_two_slo(
     if fix or cost:
         log.note(46, d.fix_free, d.fix_cap, int(d.fix_between * 1e6))
     if cost:
-        # c_post (ns), c_rx (ps per byte), correlation x 1e6 (+ 1e7: merged).
+        # c_post (ns), c_rx (ps per byte), correlation x 1e6 (+ 1e7: merged);
+        # COST_POSTED: the step before's Attention samples in place of c_post
+        # (0), the correlation of the stages' time and KV bytes.
         c_post, c_rx, corr, merged = d.cost
         mark = int(corr * 1e6) + (10_000_000 if merged else 0)
-        log.note(55, int(c_post * 1e9), int(c_rx * 1e12), mark)
+        first = d.cost_clean if cost_posted else int(c_post * 1e9)
+        log.note(55, first, int(c_rx * 1e12), mark)
     if time_lower:
         log.note(67, d.time_bytes_want, d.time_position, int(d.time_rest * 1e6))
 
@@ -309,7 +313,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "Paced KV pull two_slo fixes: b_cap=%s quiet=%d check_due=%s "
                     "post_thread=%s release_in_wait=%s steplog=%s waitmark=%s "
                     "runlog=%s combine_est=%s tpot_margin=%s ffn_gbps=%s "
-                    "time_lower=%s",
+                    "time_lower=%s cost_posted=%s cost_window=%d",
                     pace.b_cap,
                     pace.quiet,
                     pace.check_due,
@@ -322,6 +326,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.tpot_margin,
                     pace.ffn_rate * 8 / 1e9,
                     pace.time_lower,
+                    pace.cost_posted,
+                    pace.cost_window,
                 )
         # RELEASE_IN_WAIT: the READs seen complete (request, handle,
         # telemetry), not released yet, and the step's counts for kind 63.
@@ -682,7 +688,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             if self._pacer.cfg.policy == "two_slo" and (log := kv_readlog()):
                 cfg = self._pacer.cfg
                 _note_two_slo(
-                    log, self._pacer.decision2, cfg.fix, cfg.cost, cfg.time_lower
+                    log,
+                    self._pacer.decision2,
+                    cfg.fix,
+                    cfg.cost,
+                    cfg.time_lower,
+                    cfg.cost_posted,
                 )
             if _KV_STEPLOG:
                 begin_ns = time.perf_counter_ns() - b0
