@@ -239,11 +239,13 @@ at its pieces when partial sums arrive and while it waits, so:
   delay ``d`` from a dispatch to its FFN computation, the time each one's
   partial sums leave: ``e_k = max(dispatch_k + d, e_(k-1)) + t_ffn``, from the
   time the partial sums just received left. That time is the receive less
-  their transfer (bytes at ``B``) and ``alpha`` when the engine was waiting
-  for them, and their own prediction when it was not (handled later than
-  they came in, or waited for less than 50 us); ``d`` is the 10th
-  percentile of the recent samples (time left - ``t_ffn`` - dispatch) at the
-  receives waited for. A window ends
+  their transfer and ``alpha`` when the engine was waiting for them (the
+  transfer at the slower of ``B`` and, with ``FFN_GBPS``, this rank's share
+  of the FFN rank's port: ``FFN_GBPS`` over the Attention ranks per FFN
+  rank, as the dispatches), and their own prediction when it was not
+  (handled later than they came in, or waited for less than 50 us); ``d`` is
+  the 10th percentile of the recent samples (time left - ``t_ffn`` -
+  dispatch) at the receives waited for. A window ends
   ``MARGIN_US`` before the first ``e_k`` whose partial sums are not in yet
   (none while some are predicted on the link), and a small piece goes out
   while waiting only if it is in before the awaited partial sums are
@@ -2849,7 +2851,7 @@ class PullPacer:
         else:
             ffn = self._ce_ffn_terms
         if waited or pred is None:
-            left = now - inbound_bytes / self.rate - self.alpha
+            left = now - self._ce_transfer(inbound_bytes) - self.alpha
             if waited and pred is not None:
                 self.ce_errors.append(pred - left)
             if waited and sent is not None and ffn is not None:
@@ -2877,12 +2879,24 @@ class PullPacer:
             left = max(out + delay, left) + ffn
             self._ce_pred.append(left)
 
+    def _ce_transfer(self, nbytes: float) -> float:
+        """COMBINE_EST: the seconds ``nbytes`` of partial sums take on their
+        way to this rank, at the slower of its port (``B``) and its share of
+        the FFN rank's port (``FFN_GBPS`` over the Attention ranks per FFN
+        rank, when given; the dispatches' share the other way)."""
+        rate = self.rate
+        if self.cfg.ffn_rate:
+            attention_ranks, ffn_ranks = self._ranks
+            share = max(1.0, attention_ranks / max(ffn_ranks, 1))
+            rate = min(rate, self.cfg.ffn_rate / share)
+        return nbytes / rate
+
     def _ce_limit(self, now: float, waiting: bool = False) -> float | None:
         """COMBINE_EST: the seconds from ``now`` before partial sums not in
         yet are predicted to leave (0 while some are predicted on the link;
         None: nothing predicted). Those predicted in already are past, but
         not, while ``waiting``, the ones waited for."""
-        transfer = self._inbound / self.rate
+        transfer = self._ce_transfer(self._inbound)
         for i, left in enumerate(self._ce_pred):
             if left + transfer <= now and not (waiting and i == 0):
                 continue
