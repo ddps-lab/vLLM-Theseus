@@ -167,10 +167,14 @@ def _model_bytes(
 
 
 def _note_two_slo(
-    log: Any, d: pull_pacer.TwoSloDecision, fix: bool = False, cost: bool = False
+    log: Any,
+    d: pull_pacer.TwoSloDecision,
+    fix: bool = False,
+    cost: bool = False,
+    time_lower: bool = False,
 ) -> None:
     """two_slo: a step's decision as kinds 30 to 39 (and 46 with FIX, 55 with
-    COST)."""
+    COST, 67 with TIME_LOWER)."""
     t_attn, t_ffn, t_dispatch, t_combine = (int(v * 1e9) for v in d.terms)
     a_0, a_tok, a_ctx = d.coef_attn
     f_0, f_exp, f_tok = d.coef_ffn
@@ -191,6 +195,8 @@ def _note_two_slo(
         c_post, c_rx, corr, merged = d.cost
         mark = int(corr * 1e6) + (10_000_000 if merged else 0)
         log.note(55, int(c_post * 1e9), int(c_rx * 1e12), mark)
+    if time_lower:
+        log.note(67, d.time_bytes_want, d.time_position, int(d.time_rest * 1e6))
 
 
 # VLLM_NIXL_KV_POST_THREAD=1 (with the paced pull; unset: unchanged): a READ
@@ -302,7 +308,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 logger.info(
                     "Paced KV pull two_slo fixes: b_cap=%s quiet=%d check_due=%s "
                     "post_thread=%s release_in_wait=%s steplog=%s waitmark=%s "
-                    "runlog=%s combine_est=%s tpot_margin=%s ffn_gbps=%s",
+                    "runlog=%s combine_est=%s tpot_margin=%s ffn_gbps=%s "
+                    "time_lower=%s",
                     pace.b_cap,
                     pace.quiet,
                     pace.check_due,
@@ -314,6 +321,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.combine_est,
                     pace.tpot_margin,
                     pace.ffn_rate * 8 / 1e9,
+                    pace.time_lower,
                 )
         # RELEASE_IN_WAIT: the READs seen complete (request, handle,
         # telemetry), not released yet, and the step's counts for kind 63.
@@ -673,7 +681,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
             if self._pacer.cfg.policy == "two_slo" and (log := kv_readlog()):
                 cfg = self._pacer.cfg
-                _note_two_slo(log, self._pacer.decision2, cfg.fix, cfg.cost)
+                _note_two_slo(
+                    log, self._pacer.decision2, cfg.fix, cfg.cost, cfg.time_lower
+                )
             if _KV_STEPLOG:
                 begin_ns = time.perf_counter_ns() - b0
         if _KV_STEPLOG and (log := kv_readlog()) is not None:

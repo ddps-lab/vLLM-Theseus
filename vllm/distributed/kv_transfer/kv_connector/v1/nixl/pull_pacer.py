@@ -114,7 +114,12 @@ previous step's per position, times this step's tokens over its tokens),
   from its next step on. ``TPOT_MARGIN=<f>`` (0 < f <= 1, default 1) puts
   ``f x T_P x B`` in that place (lowering and raising alike), so that the
   step's own costs outside the layers (its start and end) fit in what is
-  left; the rules and ``K`` stay as they are.
+  left; the rules and ``K`` stay as they are. ``TIME_LOWER=1``: it is also
+  at least the most accurate position whose ``T_rest(p)`` (the dispatch and
+  partial-sum terms at ``D(p)``, times the ratio) is at most ``f x T_P``, or
+  when none is, the most accurate one within 1% of the least ``T_rest(p)``
+  (it lowers only as far as that makes the step shorter); the rules and
+  ``K`` stay as they are, and raising is left to the bytes as before.
 
 ``FIX=1`` (Plan 22, measured on a small host): the Attention host spends time
 on the KV it receives, about ``RECV_MS_PER_MB`` (default 1.0) per MB, so a
@@ -355,6 +360,9 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_TPOT_MARGIN`` (1.0, with ``two_slo``): the
       share ``f`` of ``T_P`` that the position wanted fits in (see the
       module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_TIME_LOWER`` (0, with ``two_slo``): 1 also
+      lowers the position wanted until ``T_rest(p)`` fits in ``f x T_P``
+      (see the module docstring).
     * ``VLLM_NIXL_KV_PULL_PACE_FFN_GBPS`` (0, with ``two_slo``): the FFN
       ranks' link rate; > 0 computes the dispatch and partial-sum terms (an
       FFN rank's port) at it instead of ``B`` (see the module docstring).
@@ -409,6 +417,7 @@ class PacerConfig:
         combine_est: bool = False,
         tpot_margin: float = 1.0,
         ffn_gbps: float = 0.0,
+        time_lower: bool = False,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -488,6 +497,8 @@ class PacerConfig:
             )
         if ffn_gbps < 0 or (ffn_gbps and policy != "two_slo"):
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_FFN_GBPS needs >= 0 and two_slo")
+        if time_lower and policy != "two_slo":
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_TIME_LOWER=1 needs two_slo")
         if quiet < 0 or (quiet and not fill):
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_QUIET must be >= 0, and > 0 needs FILL=1"
@@ -561,6 +572,8 @@ class PacerConfig:
         self.tpot_margin = tpot_margin
         # FFN_GBPS: the FFN ports' rate (bytes/s; 0: B) for their terms.
         self.ffn_rate = ffn_gbps * 1e9 / 8
+        # TIME_LOWER: the position wanted is lowered until T_rest(p) fits.
+        self.time_lower = time_lower
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
@@ -641,6 +654,7 @@ class PacerConfig:
             combine_est=os.environ.get(prefix + "COMBINE_EST", "0") != "0",
             tpot_margin=_env_float(prefix + "TPOT_MARGIN", 1.0),
             ffn_gbps=_env_float(prefix + "FFN_GBPS", 0.0),
+            time_lower=os.environ.get(prefix + "TIME_LOWER", "0") != "0",
         )
 
 
@@ -896,6 +910,11 @@ class TwoSloDecision:
     # COST: the receive costs in use (s per post, s per byte), the
     # correlation of the two inputs, and whether one cost per byte is used.
     cost: tuple[float, float, float, bool] = (0.0, 0.0, 0.0, False)
+    # TIME_LOWER: the position the bytes wanted, the one T_rest(p) wants and
+    # its T_rest(p).
+    time_bytes_want: int = 0
+    time_position: int = 0
+    time_rest: float = 0.0
 
 
 def _locked(method: Callable) -> Callable:
@@ -1702,6 +1721,17 @@ class PullPacer:
         if rule and sizes is not None and t_rest is not None:
             fit = cfg.tpot_margin * bound * b
             want = self._two_want(sizes, need, position, lowest, fit, t_rest * b)
+        if cfg.time_lower and sizes is not None and t_rest is not None and calc > 0:
+            timed, d.time_rest = self._two_time_position(
+                sizes, position, lowest, terms, calc, t_rest, cfg.tpot_margin * tpot
+            )
+            d.time_bytes_want, d.time_position = want, timed
+            if timed > want:
+                if timed > position:
+                    self._raise_streak = 0
+                    chunk = view.lower_chunk if view is not None else 1
+                    timed = min(-(-timed // chunk) * chunk, lowest)
+                want = timed
         if t_rest is None:
             t_plan = 0.0
         elif not (self._fix or self._cost):
@@ -1835,6 +1865,35 @@ class PullPacer:
         d.fix_cap = int(min(k_cap(bound), 2**62))
         t_cpu = r * max(attn + c * k, other) if calc > 0 else t_rest
         return rule, k, extra, cap, max(t_cpu, t_rest, (d_now + k) / b)
+
+    def _two_time_position(
+        self,
+        sizes: list[float],
+        position: int,
+        lowest: int,
+        terms: tuple[float, float, float, float],
+        calc: float,
+        t_rest: float,
+        limit: float,
+    ) -> tuple[int, float]:
+        """TIME_LOWER: the most accurate position whose ``T_rest(p)`` is at
+        most ``limit`` (else the most accurate one within 1% of the least)
+        and its ``T_rest(p)``: ``T_rest`` with the dispatch and partial-sum
+        terms at ``D(p)`` instead of ``D``."""
+        if not sizes[position]:
+            return position, t_rest
+        layers = max(self._layers, 1)
+        t_attn, t_ffn, t_dispatch, t_combine = terms
+        rests = []
+        for p in range(lowest + 1):
+            share = sizes[p] / sizes[position]
+            calc_p = layers * max(t_attn, t_ffn, t_dispatch * share, t_combine * share)
+            rests.append(t_rest * calc_p / calc)
+        fit = next((p for p, rest in enumerate(rests) if rest <= limit), None)
+        if fit is None:
+            least = min(rests) * 1.01
+            fit = next(p for p, rest in enumerate(rests) if rest <= least)
+        return fit, rests[fit]
 
     def _two_want(
         self,
