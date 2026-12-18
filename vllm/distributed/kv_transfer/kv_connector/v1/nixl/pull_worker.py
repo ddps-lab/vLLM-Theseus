@@ -56,7 +56,10 @@ _KV_BLOCKS_EXPIRY_SAFETY_MARGIN = 5.0
 # of them whose local and remote descriptor ids both go up by one (what one
 # larger descriptor per run would leave), c = the runs on the local side
 # alone. A run crossing from a region's last block to the next region's first
-# counts as one (rare; not told apart here).
+# counts as one (rare; not told apart here). Kind 69 counts the same with
+# runs going down by one as well (blocks freed and taken again come in
+# reverse order): b = the runs whose local and remote ids both go up, or both
+# go down, by one, c = such runs on the local side alone.
 _KV_RUNLOG = bool(_KV_READLOG_PATH) and (
     os.environ.get("VLLM_NIXL_KV_RUNLOG", "0") != "0"
 )
@@ -65,6 +68,16 @@ _KV_RUNLOG = bool(_KV_READLOG_PATH) and (
 def _id_runs(ids: np.ndarray) -> np.ndarray:
     """Where a run of ids going up by one breaks (after each element)."""
     return np.diff(ids.astype(np.int64)) != 1
+
+
+def _id_runs_either(ids: np.ndarray, other: np.ndarray | None = None) -> np.ndarray:
+    """Where a run of ids going up or down by one (``other``'s by the same
+    step) breaks (after each element)."""
+    step = np.diff(ids.astype(np.int64))
+    ok = np.abs(step) == 1
+    if other is not None:
+        ok &= np.diff(other.astype(np.int64)) == step
+    return ~ok
 
 
 class _PacedRead:
@@ -122,6 +135,19 @@ class _PacedRead:
                 end - start,
                 1 + int(np.count_nonzero(joint)),
                 1 + int(np.count_nonzero(local_breaks)),
+            )
+            local_ids = args["local_ids"][start:end]
+            log.read_note(
+                69,
+                handle,
+                end - start,
+                1
+                + int(
+                    np.count_nonzero(
+                        _id_runs_either(local_ids, args["remote_ids"][start:end])
+                    )
+                ),
+                1 + int(np.count_nonzero(_id_runs_either(local_ids))),
             )
         self._next = end
         self.remaining_bytes -= posted
