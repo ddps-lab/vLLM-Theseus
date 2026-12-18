@@ -109,7 +109,10 @@ previous step's per position, times this step's tokens over its tokens),
 * The position it wants: the most accurate one with ``D(p) + K_need <= T_P x
   B`` (else the least accurate allowed), whatever the rule; the format rule
   sends it with the dispatches and every rank uses what the FFN ranks return
-  from its next step on.
+  from its next step on. ``TPOT_MARGIN=<f>`` (0 < f <= 1, default 1) puts
+  ``f x T_P x B`` in that place (lowering and raising alike), so that the
+  step's own costs outside the layers (its start and end) fit in what is
+  left; the rules and ``K`` stay as they are.
 
 ``FIX=1`` (Plan 22, measured on a small host): the Attention host spends time
 on the KV it receives, about ``RECV_MS_PER_MB`` (default 1.0) per MB, so a
@@ -347,6 +350,9 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_COMBINE_EST`` (0, with ``two_slo`` and
       ``FILL``): 1 ends the windows before the next partial sums are
       predicted to go on the link (see the module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_TPOT_MARGIN`` (1.0, with ``two_slo``): the
+      share ``f`` of ``T_P`` that the position wanted fits in (see the
+      module docstring).
     """
 
     def __init__(
@@ -396,6 +402,7 @@ class PacerConfig:
         quiet: int = 0,
         check_due: bool = False,
         combine_est: bool = False,
+        tpot_margin: float = 1.0,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -469,6 +476,10 @@ class PacerConfig:
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_COMBINE_EST=1 needs FILL=1 and two_slo"
             )
+        if not 0 < tpot_margin <= 1 or (tpot_margin != 1 and policy != "two_slo"):
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_TPOT_MARGIN needs 0 < f <= 1 and two_slo"
+            )
         if quiet < 0 or (quiet and not fill):
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_QUIET must be >= 0, and > 0 needs FILL=1"
@@ -538,6 +549,8 @@ class PacerConfig:
         # COMBINE_EST: FILL's windows end before the next partial sums are
         # predicted to go on the link.
         self.combine_est = combine_est
+        # TPOT_MARGIN: the position wanted fits in this share of T_P.
+        self.tpot_margin = tpot_margin
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
@@ -616,6 +629,7 @@ class PacerConfig:
             quiet=int(_env_float(prefix + "QUIET", 0.0)),
             check_due=os.environ.get(prefix + "CHECK_DUE", "0") != "0",
             combine_est=os.environ.get(prefix + "COMBINE_EST", "0") != "0",
+            tpot_margin=_env_float(prefix + "TPOT_MARGIN", 1.0),
         )
 
 
@@ -1675,7 +1689,8 @@ class PullPacer:
                 cap = k
         want = position
         if rule and sizes is not None and t_rest is not None:
-            want = self._two_want(sizes, need, position, lowest, bound * b, t_rest * b)
+            fit = cfg.tpot_margin * bound * b
+            want = self._two_want(sizes, need, position, lowest, fit, t_rest * b)
         if t_rest is None:
             t_plan = 0.0
         elif not (self._fix or self._cost):
