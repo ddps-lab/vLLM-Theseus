@@ -13,6 +13,7 @@ from vllm.distributed.device_communicators import link_pacer
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_pacer
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     _KV_HASHLOG_PATH,
+    _KV_STEPLOG,
     NixlBaseConnectorWorker,
     kv_readlog,
 )
@@ -239,7 +240,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 )
                 # The receive cost fixes, on a line of their own so that the
                 # start line above keeps its end (the launcher anchors it).
-                logger.info("Paced KV pull two_slo fixes: b_cap=%s", pace.b_cap)
+                logger.info(
+                    "Paced KV pull two_slo fixes: b_cap=%s steplog=%s",
+                    pace.b_cap,
+                    _KV_STEPLOG,
+                )
 
     def _read_in_flight(self, piece: tuple[str, int]) -> bool:
         """For the pacer: asked until it answers no, once, for every piece.
@@ -386,6 +391,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
         """
+        if _KV_STEPLOG:
+            w0, c0 = time.perf_counter_ns(), time.thread_time_ns()
+            begin_ns = 0
         if metadata.kvhash_send:
             self._kvhash_send.update(metadata.kvhash_send)
         for req_id, meta in metadata.reqs_to_recv.items():
@@ -445,6 +453,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._send_heartbeats(metadata)
 
         if self._pacer is not None:
+            if _KV_STEPLOG:
+                b0 = time.perf_counter_ns()
             mb_tokens = None
             if self._pacer.cfg.policy == "two_slo":
                 # The step's micro-batches (padded), as the forward splits it.
@@ -463,6 +473,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             if self._pacer.cfg.policy == "two_slo" and (log := kv_readlog()):
                 cfg = self._pacer.cfg
                 _note_two_slo(log, self._pacer.decision2, cfg.fix, cfg.cost)
+            if _KV_STEPLOG:
+                begin_ns = time.perf_counter_ns() - b0
+        if _KV_STEPLOG and (log := kv_readlog()) is not None:
+            log.note(
+                56,
+                time.perf_counter_ns() - w0,
+                begin_ns,
+                time.thread_time_ns() - c0,
+            )
 
     def _is_turn2_read_expired(self, meta: ReqMeta) -> bool:
         """Whether D's cached blocks for this turn-2 readback have (nearly) expired."""

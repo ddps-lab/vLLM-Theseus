@@ -152,7 +152,21 @@ logger = init_logger(__name__)
 #            them: wall
 #   kind 52 (GAP_AFTER, at the step's end): the delay from a receive to its
 #            handling (ns): median, 90th percentile, count
+# VLLM_NIXL_KV_STEPLOG=1 (with VLLM_NIXL_KV_READLOG; a measurement, unset:
+# nothing changes) adds, READ number -1:
+#   kind 56 (pull, at the end of start_load_kv): a = start_load_kv wall ns,
+#            b = the pacer's step start in it (on_step_begin and its records)
+#            wall ns, c = start_load_kv thread CPU ns
+#   kind 57 (at the end of get_finished): a, b, c = wall ns of _kv_step_end,
+#            _get_new_notifs and _pop_done_transfers
+#   kind 58: a = wall ns of the finished READs' telemetry and release in
+#            _pop_done_transfers, b = READs checked, c = READs finished
+#   kind 59: a = get_finished wall ns, b = its thread CPU ns, c = wall ns
+#            after _pop_done_transfers
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
+_KV_STEPLOG = bool(_KV_READLOG_PATH) and (
+    os.environ.get("VLLM_NIXL_KV_STEPLOG", "0") != "0"
+)
 _KV_READLOG_RECORD = struct.Struct("<qqqqqq")
 _KV_READLOG_FLUSH_BYTES = 1 << 16
 
@@ -767,6 +781,10 @@ class NixlBaseConnectorWorker:
         # finish reading before safely freeing the blocks.
         self.consumer_notification_counts_by_req = defaultdict[ReqId, int](int)
         self.xfer_stats = NixlKVConnectorStats()
+        # VLLM_NIXL_KV_STEPLOG: _pop_done_transfers' share of a step.
+        self._steplog_release_ns = 0
+        self._steplog_checked = 0
+        self._steplog_finished = 0
 
         self._physical_blocks_per_logical_kv_block = 1
         self._sync_block_size_with_kernel()
@@ -2285,9 +2303,20 @@ class NixlBaseConnectorWorker:
         to track which workers are done.
         """
         assert self.transfer_topo is not None
+        steplog = _KV_STEPLOG
+        if steplog:
+            w0, c0 = time.perf_counter_ns(), time.thread_time_ns()
+            self._steplog_release_ns = 0
+            self._steplog_checked = self._steplog_finished = 0
         self._kv_step_end()
+        if steplog:
+            w1 = time.perf_counter_ns()
         done_sending = self._get_new_notifs()
+        if steplog:
+            w2 = time.perf_counter_ns()
         done_recving = self._pop_done_transfers(self._recving_transfers)
+        if steplog:
+            w3 = time.perf_counter_ns()
         if _kv_readlog is not None:
             _kv_readlog.flush()
 
@@ -2382,6 +2411,16 @@ class NixlBaseConnectorWorker:
             del self._reqs_to_send[req_id]
             done_sending.add(req_id)
 
+        if steplog and (log := kv_readlog()) is not None:
+            w4 = time.perf_counter_ns()
+            log.note(57, w1 - w0, w2 - w1, w3 - w2)
+            log.note(
+                58,
+                self._steplog_release_ns,
+                self._steplog_checked,
+                self._steplog_finished,
+            )
+            log.note(59, w4 - w0, time.thread_time_ns() - c0, w4 - w3)
         return done_sending, done_recving
 
     def _sync_device_after_mamba_recv(
@@ -2442,10 +2481,14 @@ class NixlBaseConnectorWorker:
             for handle in handles:
                 try:
                     xfer_state = self.nixl_wrapper.check_xfer_state(handle)
+                    if _KV_STEPLOG:
+                        self._steplog_checked += 1
                     if xfer_state == "DONE" and self._held_on_link(handle):
                         in_progress.append(handle)
                         continue
                     if xfer_state == "DONE":
+                        if _KV_STEPLOG:
+                            r0 = time.perf_counter_ns()
                         # Get telemetry from NIXL
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
                         self.xfer_stats.record_transfer(res)
@@ -2458,6 +2501,9 @@ class NixlBaseConnectorWorker:
                                 res.postDuration,
                             )
                         self.nixl_wrapper.release_xfer_handle(handle)
+                        if _KV_STEPLOG:
+                            self._steplog_release_ns += time.perf_counter_ns() - r0
+                            self._steplog_finished += 1
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
                         continue
