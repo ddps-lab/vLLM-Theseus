@@ -80,7 +80,9 @@ previous step's per position, times this step's tokens over its tokens),
 * ``T_rest`` = MoE layers x the largest of four terms of a layer, the
   Attention computation of the step's micro-batches, their FFN computation,
   their dispatches (the larger of this rank's port and an FFN rank's) and
-  their partial sums on an FFN rank's port, times the mean of (measured step
+  their partial sums on an FFN rank's port (both at ``B``, or with
+  ``FFN_GBPS=<Gbit/s>`` at the FFN ranks' link rate when it differs from the
+  Attention's), times the mean of (measured step
   time - the KV taken past the room at ``B``) / max(computed ``T_rest``,
   ``D / B``) over the last ``RATIO_WINDOW`` steps (before four: the last
   measured step time). A micro-batch's Attention takes ``a_0 + a_tok x tokens
@@ -353,6 +355,9 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_TPOT_MARGIN`` (1.0, with ``two_slo``): the
       share ``f`` of ``T_P`` that the position wanted fits in (see the
       module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_FFN_GBPS`` (0, with ``two_slo``): the FFN
+      ranks' link rate; > 0 computes the dispatch and partial-sum terms (an
+      FFN rank's port) at it instead of ``B`` (see the module docstring).
     """
 
     def __init__(
@@ -403,6 +408,7 @@ class PacerConfig:
         check_due: bool = False,
         combine_est: bool = False,
         tpot_margin: float = 1.0,
+        ffn_gbps: float = 0.0,
     ) -> None:
         if policy not in ("gap", "slo", "two_slo", "fixed", "ratio"):
             raise ValueError(f"unknown pull pace policy {policy!r}")
@@ -480,6 +486,8 @@ class PacerConfig:
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_TPOT_MARGIN needs 0 < f <= 1 and two_slo"
             )
+        if ffn_gbps < 0 or (ffn_gbps and policy != "two_slo"):
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_FFN_GBPS needs >= 0 and two_slo")
         if quiet < 0 or (quiet and not fill):
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_QUIET must be >= 0, and > 0 needs FILL=1"
@@ -551,6 +559,8 @@ class PacerConfig:
         self.combine_est = combine_est
         # TPOT_MARGIN: the position wanted fits in this share of T_P.
         self.tpot_margin = tpot_margin
+        # FFN_GBPS: the FFN ports' rate (bytes/s; 0: B) for their terms.
+        self.ffn_rate = ffn_gbps * 1e9 / 8
         self.postlog = postlog
         # GAP_AFTER: a receive is handled (decided and posted) once the
         # Attention rank has launched the GPU work after it ("combine": the
@@ -630,6 +640,7 @@ class PacerConfig:
             check_due=os.environ.get(prefix + "CHECK_DUE", "0") != "0",
             combine_est=os.environ.get(prefix + "COMBINE_EST", "0") != "0",
             tpot_margin=_env_float(prefix + "TPOT_MARGIN", 1.0),
+            ffn_gbps=_env_float(prefix + "FFN_GBPS", 0.0),
         )
 
 
@@ -1884,6 +1895,8 @@ class PullPacer:
         micro-batch's round (logged only) and ``T_rest`` before the ratio."""
         layers = self._layers
         b = self.rate
+        # FFN_GBPS: the transfers through an FFN rank's port at its rate.
+        port = self.cfg.ffn_rate or b
         real = self._mb_real
         total = sum(real) or 1
         a_0, a_tok, a_ctx = self.coef_attn
@@ -1906,10 +1919,11 @@ class PullPacer:
             t_attn += attn
             t_ffn += ffn
             round_term = max(
-                round_term, attn + ffn + (dispatch + d_now / layers) * share / b
+                round_term,
+                attn + ffn + (dispatch + d_now / layers) * share / min(b, port),
             )
-        t_dispatch = dispatch * max(1.0, attn_ranks / ffn_ranks) / b
-        t_combine = d_now / layers * attn_ranks / ffn_ranks / b
+        t_dispatch = dispatch * max(1.0, attn_ranks / ffn_ranks) / port
+        t_combine = d_now / layers * attn_ranks / ffn_ranks / port
         terms = (t_attn, t_ffn, t_dispatch, t_combine)
         return terms, round_term, layers * max(terms)
 
