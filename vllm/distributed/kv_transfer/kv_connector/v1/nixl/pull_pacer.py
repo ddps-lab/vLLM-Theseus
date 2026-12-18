@@ -144,6 +144,14 @@ t_combine), (D + K) / B)`` with the ``K`` the step posted, nothing taken off;
 the rules take ``K`` within ``TPOT_MARGIN x T_P`` (rule 0 when ``T_rest`` is
 beyond it).
 
+``LINK_MARGIN=<f_link>`` (0 < f_link <= 1, default 1; below 1 with ``two_slo``
+and ``COST=1`` or ``FIX=1``): the rules' link side counts ``f_link x B``, so a
+step takes ``K`` with ``D + K <= f_link x T(K) x B``: the room ``T_rest x
+f_link x B - D`` (rule 1 and 0), rule 1's and rule 3's checks, the cap and
+the planned step's link term ``(D + K) / (f_link x B)``. What FILL places
+outside the gaps (past ``T_rest x B - D``), the format position, the ratio and
+``B`` itself stay as they are.
+
 ``POSTLOG=1`` times, per step, the receives with and without a post (wall
 and thread CPU), the time after them up to the next wait, the posts and the
 in-flight checks, and within the receives the posts' make_prepped_xfer,
@@ -386,6 +394,9 @@ class PacerConfig:
     * ``VLLM_NIXL_KV_PULL_PACE_COST_POSTED`` (0, with ``COST`` and
       ``B_FIXED``): 1 fits one cost per KV byte posted in a stage over the
       last ``..._COST_WINDOW`` (1024) stages (see the module docstring).
+    * ``VLLM_NIXL_KV_PULL_PACE_LINK_MARGIN`` (1.0; below 1 with ``two_slo``
+      and ``COST`` or ``FIX``): the share ``f_link`` of ``B`` the rules'
+      link side counts (see the module docstring).
     """
 
     def __init__(
@@ -428,6 +439,7 @@ class PacerConfig:
         cost_rx_ms_per_mb: float = 0.6,
         cost_posted: bool = False,
         cost_window: int = 1024,
+        link_margin: float = 1.0,
         post_every: int = 1,
         postlog: bool = False,
         gap_after: str = "",
@@ -504,6 +516,13 @@ class PacerConfig:
             )
         if cost_window < _FIT_SAMPLES_MIN:
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_WINDOW must be >= 8")
+        if not 0 < link_margin <= 1 or (
+            link_margin != 1 and not (policy == "two_slo" and (cost or fix))
+        ):
+            raise ValueError(
+                "VLLM_NIXL_KV_PULL_PACE_LINK_MARGIN needs 0 < f <= 1, and below 1 "
+                "two_slo with COST=1 or FIX=1"
+            )
         if post_every < 1 or (post_every > 1 and not fill):
             raise ValueError("VLLM_NIXL_KV_PULL_PACE_POST_EVERY > 1 needs FILL=1")
         if deadline_tpots < 0 or (deadline_tpots > 0 and policy != "two_slo"):
@@ -582,6 +601,8 @@ class PacerConfig:
         # this many stages.
         self.cost_posted = cost_posted
         self.cost_window = cost_window
+        # LINK_MARGIN: the share of B the rules' link side counts.
+        self.link_margin = link_margin
         # POST_EVERY: FILL posts at every that many receives of a step (and
         # at its last) the windows up to the next such receive, in fewer and
         # larger pieces (1: at every receive its window).
@@ -677,6 +698,7 @@ class PacerConfig:
             cost_rx_ms_per_mb=_env_float(prefix + "COST_RX_MS_PER_MB", 0.6),
             cost_posted=os.environ.get(prefix + "COST_POSTED", "0") != "0",
             cost_window=int(_env_float(prefix + "COST_WINDOW", 1024)),
+            link_margin=_env_float(prefix + "LINK_MARGIN", 1.0),
             post_every=int(_env_float(prefix + "POST_EVERY", 1)),
             postlog=os.environ.get(prefix + "POSTLOG", "0") != "0",
             gap_after=os.environ.get(prefix + "GAP_AFTER", "").replace("0", ""),
@@ -1968,11 +1990,12 @@ class PullPacer:
         KV it receives. A step that receives ``K`` takes ``ratio x layers x
         max(t_attn + c x K / layers, t_ffn, t_dispatch, t_combine)`` (``c``:
         ``RECV_MS_PER_MB``, or with COST the fitted cost per byte) and at
-        least ``(D + K) / B`` on the link. Returns the rule, ``K``, what it
-        takes past the free room (with COST: past the link's room, which is
-        what FILL places outside the gaps and takes off the measured step),
-        the cap and the planned step time."""
-        b = self.rate
+        least ``(D + K) / B`` on the link (``B`` times LINK_MARGIN's
+        ``f_link`` here). Returns the rule, ``K``, what it takes past the free
+        room (with COST: past the link's room at ``B``, which is what FILL
+        places outside the gaps and takes off the measured step), the cap and
+        the planned step time."""
+        b = self.rate * self.cfg.link_margin
         link_extra = c is not None
         if c is None:
             c = self.cfg.recv_s_per_byte
@@ -1993,6 +2016,7 @@ class PullPacer:
 
         room = max(t_rest * b - d_now, 0.0)
         free = min(room, cpu_cap(t_rest))
+        link_room = max(t_rest * self.rate - d_now, 0.0)
         rule, extra, cap = 0, 0.0, free
         if t_rest > tpot:
             k = min(free, waiting)
@@ -2005,7 +2029,7 @@ class PullPacer:
             else:
                 fits = d_min + need <= bound * b and need <= cpu_cap(bound)
                 rule, k = (3 if fits else 4), top
-            extra = max(k - (room if link_extra else free), 0.0)
+            extra = max(k - (link_room if link_extra else free), 0.0)
             cap = k
         d.fix_free = int(min(free, 2**62))
         d.fix_cap = int(min(k_cap(bound), 2**62))

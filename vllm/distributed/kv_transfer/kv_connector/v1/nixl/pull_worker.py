@@ -313,7 +313,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "Paced KV pull two_slo fixes: b_cap=%s quiet=%d check_due=%s "
                     "post_thread=%s release_in_wait=%s steplog=%s waitmark=%s "
                     "runlog=%s combine_est=%s tpot_margin=%s ffn_gbps=%s "
-                    "time_lower=%s cost_posted=%s cost_window=%d",
+                    "time_lower=%s cost_posted=%s cost_window=%d link_margin=%s",
                     pace.b_cap,
                     pace.quiet,
                     pace.check_due,
@@ -328,6 +328,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     pace.time_lower,
                     pace.cost_posted,
                     pace.cost_window,
+                    pace.link_margin,
                 )
         # RELEASE_IN_WAIT: the READs seen complete (request, handle,
         # telemetry), not released yet, and the step's counts for kind 63.
