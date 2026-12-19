@@ -149,6 +149,14 @@ with that within the measured step, for the ``K`` the step posted (``min((last
 nothing taken off. The rules take ``K`` within ``TPOT_MARGIN x T_P`` (rule 0
 when ``T_rest`` is beyond it).
 
+Why the ``gamma x K`` term exists: it corrects for a setup short on CPU
+resources. Our GPU budget did not allow batches large enough to make the GPU
+the bottleneck, and the hosts we ran on had limited CPU resources. In that
+setup, receiving KV made a step longer even without network contention
+between the KV and the partial sums, because the software that handles them
+competes for the host CPU. This term accounts for that time. CPU resources
+are usually sufficient, and then this is not expected to be an issue.
+
 ``COST_FIXED=1`` (with ``COST_POSTED=1``, Plan 22): a step that takes KV costs
 the Attention host a fixed time ``gamma_0`` besides ``gamma`` per byte (the
 READs planned and posted at its start, their receives in its stages), both
@@ -2310,6 +2318,7 @@ class PullPacer:
             # The most KV with ratio x max(attn + c K, other) <= t
             # (COST_POSTED: max(ratio x attn + c K, ratio x other) <= t;
             # COST_FIXED: with gamma_0 in the Attention side).
+            # Why the c K term: see COST_POSTED in the module docstring.
             if calc <= 0 or c <= 0:
                 return float("inf")
             if outside:
