@@ -83,8 +83,12 @@ def _id_runs_either(ids: np.ndarray, other: np.ndarray | None = None) -> np.ndar
 class _PacedRead:
     """A READ handed to the pacer, posted a run of descriptors at a time.
 
-    The producer frees the blocks on the READ's notification, so only the run
-    that completes it carries one.
+    No run carries the producer's release notification: NIXL sends a READ's
+    notification once that READ is complete, and READs on different UCX
+    workers (a READ of 1024 descriptors or more is split over the backend's
+    threads) complete in any order, so the producer could free blocks an
+    earlier run still reads. The worker sends the release once every run of
+    the request is done (``_send_paced_release``).
     """
 
     def __init__(
@@ -92,7 +96,6 @@ class _PacedRead:
         worker: "NixlPullConnectorWorker",
         request_id: str,
         nbytes: np.ndarray,
-        notif_id: bytes,
         post_args: dict[str, Any],
         ttft_start: float | None = None,
     ) -> None:
@@ -101,7 +104,6 @@ class _PacedRead:
         self._worker = worker
         self._ends = np.cumsum(nbytes, dtype=np.int64)
         self._next = 0
-        self._notif_id = notif_id
         self._post_args = post_args
         self.total_bytes = int(self._ends[-1]) if len(nbytes) else 0
         self.remaining_bytes = self.total_bytes
@@ -118,7 +120,7 @@ class _PacedRead:
             self.request_id,
             local_block_descs_ids=args["local_ids"][start:end],
             remote_block_descs_ids=args["remote_ids"][start:end],
-            notif_id=self._notif_id if end == len(self._ends) else b"",
+            notif_id=b"",
             nbytes=posted,
             **args["fixed"],
         )
@@ -283,6 +285,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
         # Paced pull (pull_pacer.py): off unless VLLM_NIXL_KV_PULL_PACE is set.
         self._pacer: pull_pacer.PullPacer | None = None
+        # Paced pull: the release notifications (engine, PP rank, rank,
+        # message) each request sends once all its pieces are done.
+        self._paced_release: dict[str, list[tuple[str, int, int, bytes]]] = {}
         if (pace := pull_pacer.PacerConfig.from_env()) is not None:
             self._pacer = pull_pacer.PullPacer(pace, self._read_in_flight)
             pull_pacer.set_active(self._pacer)
@@ -471,7 +476,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 if (log := kv_readlog()) is not None:
                     log.note(63, self._waits_released, self._waits_release_ns, left)
                 self._waits_released = self._waits_release_ns = 0
-            return super()._pop_done_transfers(transfers)
+            done = super()._pop_done_transfers(transfers)
+            if transfers is self._recving_transfers:
+                for req_id in done:
+                    self._send_paced_release(req_id)
+            return done
 
     def _release_seen(self, transfers: dict[str, list[int]]) -> bool:
         """RELEASE_IN_WAIT: release the oldest READ seen complete, as
@@ -617,7 +626,32 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._arrivals.pop(handle, None)
         if self._pacer is not None:
             self._pacer.drop(req_id)
+            # A failed READ sends no release (NIXL does not send a failed
+            # READ's notification either): the producer frees the blocks when
+            # their lease ends.
+            self._paced_release.pop(req_id, None)
         super()._handle_failed_transfer(req_id, handle)
+
+    def _send_paced_release(self, req_id: str) -> None:
+        """Paced pull: the producer's release notifications of ``req_id``,
+        every piece of which is done."""
+        for engine_id, pp_rank, rank, notif_id in self._paced_release.pop(req_id, ()):
+            agent_name = None
+            try:
+                agent_name = self._remote_agents[engine_id][(pp_rank, rank)]
+                self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+            except Exception as e:
+                self._log_failure(
+                    failure_type="notification_failed",
+                    msg="P worker blocks will be freed after timeout. "
+                    "This may indicate network issues.",
+                    req_id=req_id,
+                    error=e,
+                    dst_engine_id=engine_id,
+                    remote_rank=rank,
+                    remote_agent_name=agent_name,
+                )
+                self.xfer_stats.record_failed_notification()
 
     def shutdown(self):
         done_seen = getattr(self, "_done_seen", None)
@@ -1023,13 +1057,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if self._pacer is not None:
             # Listed for get_finished even before its first piece is posted.
             self._recving_transfers.setdefault(request_id, [])
+            self._paced_release.setdefault(request_id, []).append(
+                (dst_engine_id, remote_pp_rank, remote_rank, notif_id)
+            )
             meta = self._recving_metadata.get(request_id)
             self._pacer.add(
                 _PacedRead(
                     self,
                     request_id,
                     self._desc_nbytes(local_block_descs_ids, block_size_ratio),
-                    notif_id,
                     dict(
                         local_ids=local_block_descs_ids,
                         remote_ids=remote_block_descs_ids,
