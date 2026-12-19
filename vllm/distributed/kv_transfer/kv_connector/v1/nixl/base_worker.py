@@ -2445,16 +2445,16 @@ class NixlBaseConnectorWorker:
             del self._reqs_to_send[req_id]
             done_sending.add(req_id)
 
-        if steplog and (log := kv_readlog()) is not None:
+        if steplog and (rlog := kv_readlog()) is not None:
             w4 = time.perf_counter_ns()
-            log.note(57, w1 - w0, w2 - w1, w3 - w2)
-            log.note(
+            rlog.note(57, w1 - w0, w2 - w1, w3 - w2)
+            rlog.note(
                 58,
                 self._steplog_release_ns,
                 self._steplog_checked,
                 self._steplog_finished,
             )
-            log.note(59, w4 - w0, time.thread_time_ns() - c0, w4 - w3)
+            rlog.note(59, w4 - w0, time.thread_time_ns() - c0, w4 - w3)
         return done_sending, done_recving
 
     def _sync_device_after_mamba_recv(

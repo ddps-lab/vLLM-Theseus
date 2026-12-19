@@ -426,8 +426,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         try:
             state = self.nixl_wrapper.check_xfer_state(handle)
             held = self._arrivals.get(handle)
-            if held is not None and self._recv_link.share:
-                held = (held[0], held[1] + self._recv_link.shift_ns(*held))
+            link = self._recv_link
+            if held is not None and link is not None and link.share:
+                held = (held[0], held[1] + link.shift_ns(*held))
             if state == "DONE" and held is not None and time.monotonic_ns() < held[1]:
                 return True
             if state == "DONE" and self._pacer is not None:
@@ -447,8 +448,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # THREAD: the pacer's thread posts and checks READs too; POST_THREAD:
         # a thread posts them.
         return (
-            os.environ.get("VLLM_NIXL_KV_PULL_PACE_THREAD", "0") != "0"
-            or _POST_THREAD
+            os.environ.get("VLLM_NIXL_KV_PULL_PACE_THREAD", "0") != "0" or _POST_THREAD
         )
 
     def _pop_done_transfers(self, transfers: dict[str, list[int]]) -> set[str]:
@@ -496,13 +496,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
     def _release_one_seen(self) -> None:
         """RELEASE_IN_WAIT: one READ seen complete, in a wait (poll)."""
-        if not self._done_seen:
+        pacer = self._pacer
+        if not self._done_seen or pacer is None:
             return
         posts = (
             self._post_lock if self._post_q is not None else contextlib.nullcontext()
         )
         w0 = time.perf_counter_ns()
-        with self._pacer.lock, posts:
+        with pacer.lock, posts:
             released = self._release_seen(self._recving_transfers)
         if released:
             self._waits_released += 1
@@ -519,8 +520,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if held is None:
             return False
         due = held[1]
-        if self._recv_link.share:
-            due += self._recv_link.shift_ns(*held)
+        link = self._recv_link
+        if link is not None and link.share:
+            due += link.shift_ns(*held)
         if time.monotonic_ns() < due:
             return True
         del self._arrivals[handle]
@@ -618,11 +620,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super()._handle_failed_transfer(req_id, handle)
 
     def shutdown(self):
-        if getattr(self, "_done_seen", None) is not None:
+        done_seen = getattr(self, "_done_seen", None)
+        if done_seen is not None:
             pull_pacer.set_poll_hook(None)
-            self._done_seen.clear()
-        if getattr(self, "_post_q", None) is not None:
-            self._post_q.put(None)
+            done_seen.clear()
+        post_q = getattr(self, "_post_q", None)
+        if post_q is not None:
+            post_q.put(None)
             self._post_thread.join(timeout=2.0)
             for handle in list(self._post_queued):
                 self.nixl_wrapper.release_xfer_handle(handle)

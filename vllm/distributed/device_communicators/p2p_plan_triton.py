@@ -30,9 +30,8 @@ from __future__ import annotations
 import logging
 
 import torch
-import triton
-import triton.language as tl
-from triton.runtime.driver import driver
+
+from vllm.triton_utils import tl, triton
 
 try:
     from triton import knobs
@@ -52,8 +51,16 @@ _CHECKED_CALLS = 2
 
 
 @triton.jit
-def _ranks(src_ptr, owner_ptr, tok, k, num_tokens, K: tl.constexpr, DIV: tl.constexpr,
-           MODE: tl.constexpr):
+def _ranks(
+    src_ptr,
+    owner_ptr,
+    tok,
+    k,
+    num_tokens,
+    K: tl.constexpr,
+    DIV: tl.constexpr,
+    MODE: tl.constexpr,
+):
     """[CHUNK, KP] ranks of the pairs of tokens ``tok``, -1 for none."""
     valid = (tok[:, None] < num_tokens) & (k[None, :] < K)
     x = tl.load(src_ptr + tok[:, None] * K + k[None, :], mask=valid, other=-1)
@@ -69,13 +76,28 @@ def _ranks(src_ptr, owner_ptr, tok, k, num_tokens, K: tl.constexpr, DIV: tl.cons
 @triton.jit(
     do_not_specialize=["num_tokens"],
     do_not_specialize_on_alignment=[
-        "src_ptr", "owner_ptr", "counts_ptr", "order_ptr", "perm_ptr"
+        "src_ptr",
+        "owner_ptr",
+        "counts_ptr",
+        "order_ptr",
+        "perm_ptr",
     ],
 )
-def _plan_kernel(src_ptr, owner_ptr, counts_ptr, order_ptr, perm_ptr, num_tokens,
-                 K: tl.constexpr, KP: tl.constexpr, W: tl.constexpr,
-                 WP: tl.constexpr, DIV: tl.constexpr, MODE: tl.constexpr,
-                 CHUNK: tl.constexpr):
+def _plan_kernel(
+    src_ptr,
+    owner_ptr,
+    counts_ptr,
+    order_ptr,
+    perm_ptr,
+    num_tokens,
+    K: tl.constexpr,
+    KP: tl.constexpr,
+    W: tl.constexpr,
+    WP: tl.constexpr,
+    DIV: tl.constexpr,
+    MODE: tl.constexpr,
+    CHUNK: tl.constexpr,
+):
     lane = tl.arange(0, CHUNK)
     k = tl.arange(0, KP)
     w = tl.arange(0, WP)
@@ -130,11 +152,25 @@ def plan(
     key = (device, src.dtype, table.dtype, top_k, world_size, experts_per_rank, mode)
     entry = _kernels.get(key)
     direct = entry is not None and entry[2] is not None and not _hooked()
-    if direct:
+    if direct and entry is not None:
         run, function, metadata, stream = entry[2]
         run(
-            1, 1, 1, stream(device), function, metadata, None, None, None,
-            src, table, counts, order, perm, num_tokens, *entry[0],
+            1,
+            1,
+            1,
+            stream(device),
+            function,
+            metadata,
+            None,
+            None,
+            None,
+            src,
+            table,
+            counts,
+            order,
+            perm,
+            num_tokens,
+            *entry[0],
         )
     else:
         if entry is None:
@@ -151,7 +187,12 @@ def plan(
             logger.info(
                 "p2p plan kernel: specialization %d (tokens %d, top_k %d, "
                 "world %d, mode %d, ids %s)",
-                len(_kernels), num_tokens, top_k, world_size, mode, src.dtype,
+                len(_kernels),
+                num_tokens,
+                top_k,
+                world_size,
+                mode,
+                src.dtype,
             )
         kernel = _plan_kernel[(1,)](
             src, table, counts, order, perm, num_tokens, *entry[0], num_warps=4
@@ -163,7 +204,7 @@ def plan(
                 kernel.run,
                 kernel.function,
                 kernel.packed_metadata,
-                driver.active.get_current_stream,
+                triton.runtime.driver.active.get_current_stream,
             )
     if entry[1] < _CHECKED_CALLS:
         entry[1] += 1
@@ -171,7 +212,9 @@ def plan(
         logger.info(
             "p2p plan kernel: %s launch of specialization %d matches the torch "
             "plan (tokens %d)",
-            "direct" if direct else "JIT", len(_kernels), num_tokens,
+            "direct" if direct else "JIT",
+            len(_kernels),
+            num_tokens,
         )
 
 

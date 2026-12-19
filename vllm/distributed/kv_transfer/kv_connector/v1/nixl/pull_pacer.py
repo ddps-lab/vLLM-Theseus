@@ -594,9 +594,7 @@ class PacerConfig:
                 "VLLM_NIXL_KV_PULL_PACE_COST_POSTED=1 needs COST=1 and B_FIXED=1"
             )
         if cost_fixed and not cost_posted:
-            raise ValueError(
-                "VLLM_NIXL_KV_PULL_PACE_COST_FIXED=1 needs COST_POSTED=1"
-            )
+            raise ValueError("VLLM_NIXL_KV_PULL_PACE_COST_FIXED=1 needs COST_POSTED=1")
         if fill_cap and policy != "two_slo":
             raise ValueError(
                 "VLLM_NIXL_KV_PULL_PACE_FILL_CAP=1 needs the two_slo policy"
@@ -2202,8 +2200,8 @@ class PullPacer:
             self._ce_ffn_terms = terms[1] / d.m
         d.coef_attn, d.coef_ffn = self.coef_attn, self.coef_ffn
         if self._cost_fit is not None:
-            fit = self._cost_fit
-            d.cost = (*self._cost_coef, fit.corr, fit.merged)
+            cost_fit = self._cost_fit
+            d.cost = (*self._cost_coef, cost_fit.corr, cost_fit.merged)
         d.late = len(late)
         self._two_step = t_plan if rule else tpot
         # Only a rank that receives partial sums (an AFD Attention rank) and
@@ -2977,9 +2975,7 @@ class PullPacer:
         if self._gap_i % _FILL_SPLIT_EVERY == 1 and len(self._own) >= 4:
             wait_at = now + _quantile(self._own, 0.5)
         limit = self._ce_limit(now) if self._ce else None
-        self._fill_window(
-            now, room, left + 1, wait_at=wait_at, idle=idle, limit=limit
-        )
+        self._fill_window(now, room, left + 1, wait_at=wait_at, idle=idle, limit=limit)
         waits = self._slot_wait.get(self._gap_i)
         if (
             self.cfg.ahead
@@ -3127,6 +3123,7 @@ class PullPacer:
         sent = self._ce_disp.popleft() if self._ce_disp else None
         sent_in = self._ce_disp_in.popleft() if self._ce_disp_in else None
         pred = self._ce_pred.popleft() if self._ce_pred else None
+        ffn: float | None
         if self._ce_ffn:
             ffn = _quantile(self._ce_ffn, 0.5)
         elif len(self._ce_ffn_seen) >= _CE_SEEN_MIN:
