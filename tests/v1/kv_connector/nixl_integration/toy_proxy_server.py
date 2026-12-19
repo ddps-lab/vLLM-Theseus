@@ -87,6 +87,8 @@ async def lifespan(app: FastAPI):
     app.state.kv_report_counts = {}
     app.state.kv_reports_bad = 0
     app.state.kv_held = []
+    app.state.kv_passed = 0
+    app.state.kv_passed_done = 0
     transport = None
     if global_args.kv_pace_report_port:
         transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
@@ -153,20 +155,30 @@ def kv_pace_blocked(reports: dict, now: float, stale_s: float) -> bool:
     return any(entry[4] and now - entry[3] <= stale_s for entry in reports.values())
 
 
-async def next_open_decode(app) -> tuple[dict, float]:
+async def next_open_decode(app) -> tuple[dict, float, int]:
     """[theseus plan22] The next decode client in round-robin order whose
-    node is not blocked, waiting while all are; and the seconds waited."""
+    node is not blocked, waiting while all are; the seconds waited and the
+    blocked clients passed over on the way to it."""
     state = app.state
     stale_s = global_args.kv_pace_report_stale_ms / 1000
     start = time.monotonic()
     while True:
         now = time.monotonic()
-        for _ in state.decode_clients:
+        for passed in range(len(state.decode_clients)):
             client = state.decode_clients[next(state.decode_iterator)]
             reports = state.kv_reports.get(f"{client['host']}:{client['port']}", {})
             if not kv_pace_blocked(reports, now, stale_s):
-                return client, now - start
+                return client, now - start, passed
         await asyncio.sleep(0.001)
+
+
+async def _passed_stream(state, request_id: str, stream):
+    """[theseus plan22] The response of a request passed over a blocked
+    node, noting when it has all been sent."""
+    async for chunk in stream:
+        yield chunk
+    state.kv_passed_done += 1
+    print(f"kv pace: request {request_id} done")
 
 
 def _print_kv_pace(state, when: str) -> None:
@@ -179,7 +191,8 @@ def _print_kv_pace(state, when: str) -> None:
         f"kv pace {when}: reports {state.kv_report_counts} (bad "
         f"{state.kv_reports_bad}), (first, last) step per process {steps}, "
         f"requests held "
-        f"{len(held)}, held ms max {max(held, default=0.0) * 1e3:.1f}",
+        f"{len(held)}, held ms max {max(held, default=0.0) * 1e3:.1f}, "
+        f"requests passed {state.kv_passed} (done {state.kv_passed_done})",
         flush=True,
     )
 
@@ -329,11 +342,19 @@ async def _handle_completions(api: str, request: Request):
         # [theseus plan22] With the decode nodes' reports, the decode node is
         # picked first and the request waits here while all are blocked.
         decode_client_info = None
+        passed = 0
         if global_args.kv_pace_report_port:
-            decode_client_info, held = await next_open_decode(request.app)
+            decode_client_info, held, passed = await next_open_decode(request.app)
             if held > 0.001:
                 request.app.state.kv_held.append(held)
                 print(f"kv pace: request {request_id} held {held * 1e3:.1f} ms")
+            if passed:
+                request.app.state.kv_passed += 1
+                print(
+                    f"kv pace: request {request_id} passed {passed} blocked "
+                    f"nodes to {decode_client_info['host']}:"
+                    f"{decode_client_info['port']}"
+                )
 
         # Get the next prefill client in round-robin fashion
         prefill_client_info = get_next_client(request.app, "prefill")
@@ -366,7 +387,10 @@ async def _handle_completions(api: str, request: Request):
             ):
                 yield chunk
 
-        return StreamingResponse(generate_stream(), media_type="application/json")
+        stream = generate_stream()
+        if passed:
+            stream = _passed_stream(request.app.state, request_id, stream)
+        return StreamingResponse(stream, media_type="application/json")
 
     except Exception as e:
         import sys
