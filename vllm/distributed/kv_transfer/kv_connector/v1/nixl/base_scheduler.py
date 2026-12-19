@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Base scheduler-side logic for the NIXL connector."""
 
+import os
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -59,6 +60,10 @@ class NixlBaseConnectorScheduler:
     ):
         self.vllm_config = vllm_config
         self.block_size = vllm_config.cache_config.block_size
+        # [theseus plan22] The paced pull's two_slo policy counts the context
+        # tokens of every step (its Attention time).
+        pace = os.environ.get("VLLM_NIXL_KV_PULL_PACE", "")
+        self._count_context = pace.split(":")[0] == "two_slo"
         self.engine_id: EngineId = engine_id
         self.kv_cache_config = kv_cache_config
         self.side_channel_host = envs.VLLM_NIXL_SIDE_CHANNEL_HOST
@@ -109,6 +114,8 @@ class NixlBaseConnectorScheduler:
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
         self._reqs_in_batch: set[ReqId] = set()
+        # VLLM_NIXL_KV_HASHLOG (producer): the blocks of the requests to send.
+        self._kvhash_send: dict[ReqId, list[int]] = {}
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
         self._reqs_not_processed: set[ReqId] = set()
@@ -419,8 +426,17 @@ class NixlBaseConnectorScheduler:
             self._build_save_meta(meta, scheduler_output)
 
         meta.reqs_to_send = self._reqs_need_send
+        if self._kvhash_send:
+            meta.kvhash_send = self._kvhash_send
+            self._kvhash_send = {}
         meta.reqs_in_batch = self._reqs_in_batch
         meta.reqs_not_processed = self._reqs_not_processed
+        # [theseus plan22] For the paced pull: the step's tokens.
+        meta.step_tokens = scheduler_output.total_num_scheduled_tokens
+        if self._count_context:
+            meta.step_context = sum(
+                r.num_computed_tokens for r in scheduler_output.scheduled_new_reqs
+            ) + sum(scheduler_output.scheduled_cached_reqs.num_computed_tokens)
 
         # Package heartbeats, throttled by heartbeat_interval.
         if self._heartbeat_by_engine:

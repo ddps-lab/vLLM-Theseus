@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Base worker-side logic for the NIXL connector."""
 
+import atexit
 import itertools
 import logging
 import os
 import queue
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -92,20 +94,111 @@ logger = init_logger(__name__)
 #   kind 1 (complete): a = bytes, b = transfer us, c = post us (NIXL telemetry);
 #                      the time is when get_finished saw it, at the end of a step
 #   kind 2 (failed)
+#   kind 64 (VLLM_NIXL_KV_RUNLOG, pull_worker.py): a READ's descriptors and
+#            runs of contiguous ones
+#   kind 69 (VLLM_NIXL_KV_RUNLOG, pull_worker.py): the same, with runs going
+#            down by one as well
+#   kind 63 (VLLM_NIXL_KV_RELEASE_IN_WAIT, at get_finished): a = the READs
+#            released in the step's waits, b = their wall ns, c = those seen
+#            complete and released in get_finished
+#   kind 62 (VLLM_NIXL_KV_POST_THREAD, after kind 0): a = ns from the hand-over
+#            to the thread's transfer() call, b = transfer() wall ns, c = its
+#            thread CPU ns (kind 0's b is then make_prepped_xfer + transfer())
 # With the paced pull (pull_pacer.py) every posted piece is a READ of its own,
 # and the end of a step in which KV was waiting or posted adds, with READ
 # number -1:
 #   kind 4: a = pieces posted so far, b = bytes posted so far, c = bytes waiting
 #   kind 5: a = arrival rate in use (B/s), b = pieces found late so far,
 #           c = times everything waiting was posted at once
-# and with the ``slo`` policy:
+# and with the ``slo`` and ``two_slo`` policies (``two_slo`` acting: a of
+# kind 6 is K_need and c counts the steps of rule 4):
 #   kind 6: a = bytes the step needed for the TTFT deadlines, b = bytes it
 #           posted, c = steps so far whose deadlines needed more than the
 #           TPOT slack (counted once the step time is measured)
 #   kind 7: a = step time in use (us), b = bytes the TPOT slack allowed beyond
 #           the idle time, c = requests whose last piece was posted after
 #           their deadline so far
+# and with ``VLLM_NIXL_KV_PULL_PACE=two_slo``, at every step's start (its
+# decision; times of the terms are those of one MoE layer):
+#   kind 30: a = T_rest (us), b = planned step time T (us), c = the previous
+#            step measured (us, the engine's idle time left out)
+#   kind 31: a = D, b = D_min, c = B (bytes/s)
+#   kind 32: a = K_need, b = planned K, c = KV bytes waiting
+#   kind 33: a = rule (0..4), b = position in use, c = position wanted
+#   kind 34: a = D + K_need - T_P x B, b = K_need - K, c = KV planned past the
+#            room (bytes, each at least 0)
+#   kind 35: a = micro-batches m, b = MoE layers, c = the step's tokens
+#   kind 36: a, b, c = m x t_attn, m x t_ffn, m x t_dispatch (ns)
+#   kind 37: a = m x t_combine on an FFN rank's port (ns), b = a micro-batch's
+#            round (ns, logged only), c = ratio * 1e6 (0: not enough yet)
+#   kind 38: a = a_0 (ns), b = a_tok (ps), c = a_ctx (ps)
+#   kind 39: a = f_0 (ns), b = f_exp (ns), c = f_tok (ps)
+# and at every step's end:
+#   kind 40: a = partial-sum bytes received, b = KV bytes posted, c = the
+#            step's length (us, its start to its end)
+#   kind 41: a = the pieces' rooms (bytes), b = KV posted past the room, c =
+#            requests that could not make their deadline any more
+#   kind 42: a = the first wait for partial sums, b = the first receive, c =
+#            the last receive (us after the step's start, -1: none); with c
+#            of kind 40 and the record's time (the step's end) they place
+#            the step's five moments
+#   kind 43 (VLLM_NIXL_KV_PULL_PACE_FILL=1): a = alpha, the time from posting
+#            a READ to its first bytes (us), b = rate samples taken so far,
+#            c = the step's completions seen on time
+#   kind 44 (THREAD, AHEAD or END_WAIT): a = the looks of the pacer's thread
+#            in the step, b = END_WAIT's wait at the step's end (us), c = the
+#            pieces AHEAD posted in the step
+#   kind 45 (FILL): a = alpha samples taken so far, b = 1 when B is measured
+#            (0: GBPS), c = B samples taken in the step
+#   kind 60 (FILL): a = the windows opened at a receive inside the step, b =
+#            those whose receive had fewer than two times (the window's room
+#            then comes from the Attention's own time), c = the step's
+#            window times QUIET left out
+#   kind 65 (COMBINE_EST): a = the step's windows cut to end before the next
+#            partial sums leave, b = the bytes they lost, c = the waits in
+#            which a small piece was held back; then one kind 66 per receive
+#            waited for: a = its predicted leaving time less the time seen
+#            (ns)
+#   kind 68 (COST_FIXED, at the step's start): a = gamma_0 in use (ns), b =
+#            the fit's samples, c = the pacer's time for the step before's
+#            sample and the fit (ns)
+#   kind 46 (FIX, at the step's start): a = the KV the step takes without
+#            making T_rest longer, b = the most it takes within the step
+#            target, c = the time between steps in use (us, median)
+#   kinds 47 to 51 (POSTLOG, at the step's end, ns): 47 = the receives
+#            (on_gap) that posted: wall, thread CPU, count; 48 = those that
+#            did not; 49 = after a receive that posted, up to the next wait:
+#            wall, thread CPU, and the posts (PendingRead.post) wall; 50 = the
+#            same after one that did not, and the posts' thread CPU; 51 = the
+#            in-flight checks inside the receives: wall, count, and outside
+#            them: wall
+#   kind 52 (GAP_AFTER, at the step's end): the delay from a receive to its
+#            handling (ns): median, 90th percentile, count
+# VLLM_NIXL_KV_STEPLOG=1 (with VLLM_NIXL_KV_READLOG; a measurement, unset:
+# nothing changes) adds, READ number -1:
+#   kind 56 (pull, at the end of start_load_kv): a = start_load_kv wall ns,
+#            b = the pacer's step start in it (on_step_begin and its records)
+#            wall ns, c = start_load_kv thread CPU ns
+#   kind 57 (at the end of get_finished): a, b, c = wall ns of _kv_step_end,
+#            _get_new_notifs and _pop_done_transfers
+#   kind 58: a = wall ns of the finished READs' telemetry and release in
+#            _pop_done_transfers, b = READs checked, c = READs finished
+#   kind 59: a = get_finished wall ns, b = its thread CPU ns, c = wall ns
+#            after _pop_done_transfers
 _KV_READLOG_PATH = os.environ.get("VLLM_NIXL_KV_READLOG", "")
+_KV_STEPLOG = bool(_KV_READLOG_PATH) and (
+    os.environ.get("VLLM_NIXL_KV_STEPLOG", "0") != "0"
+)
+# VLLM_NIXL_KV_WAITMARK=1 (with VLLM_NIXL_KV_READLOG and the paced pull; a
+# measurement, unset: nothing changes) adds, at the step's first wait for
+# partial sums, READ number -1:
+#   kind 61: a, b, c = wall-clock ns of on_inbound_wait's start, after its
+#            flush_gap (a with GAP_AFTER=yield) and after its on_wait
+_KV_WAITMARK = bool(_KV_READLOG_PATH) and (
+    os.environ.get("VLLM_NIXL_KV_WAITMARK", "0") != "0"
+)
+_KV_READLOG_RECORD = struct.Struct("<qqqqqq")
+_KV_READLOG_FLUSH_BYTES = 1 << 16
 
 
 class _KvReadLog:
@@ -114,11 +207,21 @@ class _KvReadLog:
         self._fd = os.open(f"{prefix}.{os.getpid()}.bin", flags, 0o644)
         self._numbers: dict[int, int] = {}
         self._next = 0
+        # Records are kept in memory and written once per step, after the
+        # forward (get_finished), or when 64 KiB are waiting: a write per
+        # record cost the model threads a system call on the hot path.
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+        atexit.register(self.flush)
 
     def posted(self, handle: int, descs: int, post_ns: int, pp_rank: int) -> None:
         number = self._numbers[handle] = self._next
         self._next += 1
         self._write(0, number, descs, post_ns, pp_rank)
+
+    def read_note(self, kind: int, handle: int, a: int, b: int, c: int) -> None:
+        """A record of a posted READ, with its number."""
+        self._write(kind, self._numbers.get(handle, -1), a, b, c)
 
     def finished(self, kind: int, handle: int | None, a: int, b: int, c: int) -> None:
         number = self._numbers.pop(handle, -1) if handle is not None else -1
@@ -128,12 +231,95 @@ class _KvReadLog:
         self._write(kind, -1, a, b, c)
 
     def _write(self, kind: int, number: int, a: int, b: int, c: int) -> None:
-        os.write(
-            self._fd, struct.pack("<qqqqqq", kind, time.time_ns(), number, a, b, c)
-        )
+        record = _KV_READLOG_RECORD.pack(kind, time.time_ns(), number, a, b, c)
+        with self._lock:
+            self._buf += record
+            full = len(self._buf) >= _KV_READLOG_FLUSH_BYTES
+        if full:
+            self.flush()
+
+    def flush(self) -> None:
+        with self._lock:
+            buf, self._buf = self._buf, bytearray()
+        view = memoryview(buf)
+        while view:
+            view = view[os.write(self._fd, view) :]
 
 
 _kv_readlog: _KvReadLog | None = None
+
+# VLLM_NIXL_KV_HASHLOG=<path prefix> (a check, unset: nothing changes): the md5
+# of every KV block a request moves, on both sides, at the step's end once the
+# transfer is over, appended to <prefix>.<pid>.txt as lines
+# "<side> <producer request id> <producer block id> <md5>": side P when the
+# consumer has read the request's blocks (before they are freed), side D when
+# this rank has read them (the bytes of its local block). A READ copies whole
+# blocks, so the two sides' lines of one block must be the same whatever the
+# batches were.
+_KV_HASHLOG_PATH = os.environ.get("VLLM_NIXL_KV_HASHLOG", "")
+
+
+class _KvHashLog:
+    def __init__(self, prefix: str) -> None:
+        self._file = open(f"{prefix}.{os.getpid()}.txt", "a", buffering=1)  # noqa: SIM115
+
+    def blocks(
+        self,
+        side: str,
+        request_id: str,
+        regions: list[torch.Tensor],
+        pairs: list[tuple[int, int]],
+    ) -> None:
+        """``pairs``: (block of these regions, producer block id) to log."""
+        if not pairs or not regions:
+            return
+        import hashlib
+
+        local = torch.tensor([p[0] for p in pairs], dtype=torch.long)
+        per_region = [
+            region.index_select(0, local.to(region.device))
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(len(pairs), -1)
+            .cpu()
+            .numpy()
+            for region in regions
+        ]
+        for k, (_, producer_block) in enumerate(pairs):
+            digest = hashlib.md5()
+            for data in per_region:
+                digest.update(data[k].tobytes())
+            self._file.write(
+                f"{side} {request_id} {producer_block} {digest.hexdigest()}\n"
+            )
+
+
+_kv_hashlog: _KvHashLog | None = None
+
+
+def kv_hashlog() -> _KvHashLog | None:
+    global _kv_hashlog
+    if _KV_HASHLOG_PATH and _kv_hashlog is None:
+        _kv_hashlog = _KvHashLog(_KV_HASHLOG_PATH)
+    return _kv_hashlog
+
+
+def _agent_with_pthr_delay(cls: Any, delay_us: int, name: str, config: Any) -> Any:
+    """A NIXL agent whose progress thread pauses ``delay_us`` between polls
+    (``nixl_agent`` sets ``pthrDelay`` to 0 just before it creates the
+    agent, so the bindings' constructor is wrapped for this one call)."""
+    bind = sys.modules[cls.__module__].nixlBind
+    make = bind.nixlAgent
+
+    def with_delay(agent_name: str, agent_config: Any) -> Any:
+        agent_config.pthrDelay = delay_us
+        return make(agent_name, agent_config)
+
+    bind.nixlAgent = with_delay
+    try:
+        return cls(name, config)
+    finally:
+        bind.nixlAgent = make
 
 
 def kv_readlog() -> _KvReadLog | None:
@@ -397,17 +583,49 @@ class NixlBaseConnectorWorker:
         num_threads = vllm_config.kv_transfer_config.get_from_extra_config(
             "num_threads", 4
         )
+        # Plan 22: VLLM_NIXL_KV_PULL_PACE_NIXL_THREADS replaces it (to try
+        # fewer UCX threads next to the model thread on a small host).
+        threads_env = os.environ.get("VLLM_NIXL_KV_PULL_PACE_NIXL_THREADS", "")
+        if threads_env:
+            num_threads = int(threads_env)
+            logger.info(
+                "NIXL num_threads=%d (VLLM_NIXL_KV_PULL_PACE_NIXL_THREADS)", num_threads
+            )
         if nixl_agent_config is None:
             config = None
         else:
+            sync: dict[str, Any] = {}
+            if self._nixl_strict_sync():
+                api = sys.modules[nixl_agent_config.__module__]
+                sync["sync_mode"] = api.nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT
             # Enable telemetry by default for NIXL 0.7.1 and above.
             config = (
-                nixl_agent_config(backends=self.nixl_backends, capture_telemetry=True)
+                nixl_agent_config(
+                    backends=self.nixl_backends, capture_telemetry=True, **sync
+                )
                 if len(non_ucx_backends) > 0
-                else nixl_agent_config(num_threads=num_threads, capture_telemetry=True)
+                else nixl_agent_config(
+                    num_threads=num_threads, capture_telemetry=True, **sync
+                )
             )
 
-        self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
+        # VLLM_NIXL_PTHR_DELAY_US=<us> (Plan 22, unset: unchanged): the pause
+        # of the agent's progress thread between polls. nixl._api sets it to
+        # 0, so the thread polls UCX without a pause and keeps a CPU busy even
+        # when idle, which on a small host slows the model threads.
+        pthr_delay = os.environ.get("VLLM_NIXL_PTHR_DELAY_US", "")
+        if pthr_delay:
+            if config is None or not config.enable_pthread or int(pthr_delay) < 0:
+                raise ValueError(
+                    "VLLM_NIXL_PTHR_DELAY_US needs NIXL's progress thread and a "
+                    "delay >= 0"
+                )
+            self.nixl_wrapper = _agent_with_pthr_delay(
+                nixl_wrapper_cls, int(pthr_delay), str(uuid.uuid4()), config
+            )
+            logger.info("NIXL progress thread delay %s us", pthr_delay)
+        else:
+            self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
         # Map of engine_id -> {(pp_rank, tp_rank): agent_name, ...}.
         # non-PP remote uses pp_rank 0, i.e. (0, tp_rank).
         self._remote_agents: dict[EngineId, dict[tuple[int, int], str]] = defaultdict(
@@ -534,6 +752,12 @@ class NixlBaseConnectorWorker:
         self._recving_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         # Track the expiration time of requests that are waiting to be sent.
         self._reqs_to_send: dict[ReqId, float] = {}
+        # VLLM_NIXL_KV_HASHLOG: the registered KV regions (first dim: blocks),
+        # per request to send its blocks, per request read its (local block,
+        # producer block) pairs and the producer's request id.
+        self._kvhash_regions: list[torch.Tensor] = []
+        self._kvhash_send: dict[ReqId, list[int]] = {}
+        self._kvhash_recv: dict[ReqId, tuple[str, list[tuple[int, int]]]] = {}
         # Set of requests that have been part of a batch, regardless of status.
         self._reqs_to_process: set[ReqId] = set()
 
@@ -591,6 +815,10 @@ class NixlBaseConnectorWorker:
         # finish reading before safely freeing the blocks.
         self.consumer_notification_counts_by_req = defaultdict[ReqId, int](int)
         self.xfer_stats = NixlKVConnectorStats()
+        # VLLM_NIXL_KV_STEPLOG: _pop_done_transfers' share of a step.
+        self._steplog_release_ns = 0
+        self._steplog_checked = 0
+        self._steplog_finished = 0
 
         self._physical_blocks_per_logical_kv_block = 1
         self._sync_block_size_with_kernel()
@@ -1230,6 +1458,8 @@ class NixlBaseConnectorWorker:
                     "Registering layer %s with cache shape: %s", layer_name, cache.shape
                 )
                 seen_base_addresses.append(base_addr)
+                if _KV_HASHLOG_PATH:
+                    self._kvhash_regions.append(cache)
                 # Only record non-Mamba page sizes.
                 if isinstance(layer_spec, MambaSpec):
                     self.block_len_per_layer.append(
@@ -2107,9 +2337,22 @@ class NixlBaseConnectorWorker:
         to track which workers are done.
         """
         assert self.transfer_topo is not None
+        steplog = _KV_STEPLOG
+        if steplog:
+            w0, c0 = time.perf_counter_ns(), time.thread_time_ns()
+            self._steplog_release_ns = 0
+            self._steplog_checked = self._steplog_finished = 0
         self._kv_step_end()
+        if steplog:
+            w1 = time.perf_counter_ns()
         done_sending = self._get_new_notifs()
+        if steplog:
+            w2 = time.perf_counter_ns()
         done_recving = self._pop_done_transfers(self._recving_transfers)
+        if steplog:
+            w3 = time.perf_counter_ns()
+        if _kv_readlog is not None:
+            _kv_readlog.flush()
 
         # Drain queue of requests where handshake or transfer setup failed.
         failed_recv_reqs = set[ReqId]()
@@ -2118,6 +2361,9 @@ class NixlBaseConnectorWorker:
                 failed_recv_reqs.add(self._failed_recv_reqs.get_nowait())
             except queue.Empty:
                 break
+
+        if (log := kv_hashlog()) is not None:
+            self._kvhash_done(log, done_sending, done_recving - failed_recv_reqs)
 
         # Add failed requests to done_recving for scheduler tracking
         # (blocks are already marked invalid, scheduler will handle recompute)
@@ -2199,6 +2445,16 @@ class NixlBaseConnectorWorker:
             del self._reqs_to_send[req_id]
             done_sending.add(req_id)
 
+        if steplog and (rlog := kv_readlog()) is not None:
+            w4 = time.perf_counter_ns()
+            rlog.note(57, w1 - w0, w2 - w1, w3 - w2)
+            rlog.note(
+                58,
+                self._steplog_release_ns,
+                self._steplog_checked,
+                self._steplog_finished,
+            )
+            rlog.note(59, w4 - w0, time.thread_time_ns() - c0, w4 - w3)
         return done_sending, done_recving
 
     def _sync_device_after_mamba_recv(
@@ -2259,7 +2515,14 @@ class NixlBaseConnectorWorker:
             for handle in handles:
                 try:
                     xfer_state = self.nixl_wrapper.check_xfer_state(handle)
+                    if _KV_STEPLOG:
+                        self._steplog_checked += 1
+                    if xfer_state == "DONE" and self._held_on_link(handle):
+                        in_progress.append(handle)
+                        continue
                     if xfer_state == "DONE":
+                        if _KV_STEPLOG:
+                            r0 = time.perf_counter_ns()
                         # Get telemetry from NIXL
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
                         self.xfer_stats.record_transfer(res)
@@ -2272,6 +2535,9 @@ class NixlBaseConnectorWorker:
                                 res.postDuration,
                             )
                         self.nixl_wrapper.release_xfer_handle(handle)
+                        if _KV_STEPLOG:
+                            self._steplog_release_ns += time.perf_counter_ns() - r0
+                            self._steplog_finished += 1
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
                         continue
@@ -2302,8 +2568,34 @@ class NixlBaseConnectorWorker:
                 transfers[req_id] = in_progress
         return done_req_ids
 
+    def _nixl_strict_sync(self) -> bool:
+        """Whether another thread calls the NIXL agent too (it then
+        synchronizes its calls)."""
+        return False
+
+    def _kvhash_done(
+        self, log: _KvHashLog, done_sending: set[str], done_recving: set[str]
+    ) -> None:
+        """VLLM_NIXL_KV_HASHLOG: log the blocks of the requests whose transfer
+        is over (only when a logical block is one kernel block)."""
+        if self._physical_blocks_per_logical_kv_block != 1:
+            return
+        for req_id in done_sending:
+            blocks = self._kvhash_send.pop(req_id, None)
+            if blocks:
+                log.blocks("P", req_id, self._kvhash_regions, [(b, b) for b in blocks])
+        for req_id in done_recving:
+            recv = self._kvhash_recv.pop(req_id, None)
+            if recv:
+                log.blocks("D", recv[0], self._kvhash_regions, recv[1])
+
     def _kv_step_end(self) -> None:
         """Called once per step, before the finished transfers are collected."""
+
+    def _held_on_link(self, handle: int) -> bool:
+        """Whether a finished transfer still counts as in flight (a software
+        inbound link limit, pull only)."""
+        return False
 
     def _has_pending_reads(self, req_id: str) -> bool:
         """Whether part of the request's KV is still to be posted (paced pull)."""

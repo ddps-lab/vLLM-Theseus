@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific scheduler-side logic for the NIXL connector."""
 
+import os
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -263,6 +264,10 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # blocks are always at the start of the list.
             # Here we "unpad" blocks to send the actual remote blocks to be read.
             block_ids = self.get_sw_clipped_blocks(block_ids)
+            if os.environ.get("VLLM_NIXL_KV_HASHLOG") and not is_d_node:
+                self._kvhash_send[request.request_id] = [
+                    b for group in block_ids for b in group
+                ]
 
             remote_num_tokens = request.num_computed_tokens
 

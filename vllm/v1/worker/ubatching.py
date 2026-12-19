@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import atexit
+import os
+import struct
 import threading
+import time
+from collections.abc import Callable
 
 import torch
 
@@ -15,6 +20,56 @@ _THREAD_ID_TO_CONTEXT: dict = {}
 # Here we hardcode the number of microbatches to 2 for default.
 _NUM_UBATCHES: int = 2
 _CURRENT_CONTEXTS: list["UBatchContext | None"] = []
+# Called by a micro-batch thread right after it has handed the CPU to the
+# next one, before it waits for its turn again; it runs while the next thread
+# runs, so it must not touch the forward context, the current stream or CUDA.
+_after_yield_hook: Callable[[], None] | None = None
+
+
+def set_after_yield_hook(hook: Callable[[], None] | None) -> None:
+    global _after_yield_hook
+    _after_yield_hook = hook
+
+
+# VLLM_UBATCH_TURNLOG=<path prefix> (a measurement; unset: nothing changes):
+# every hand-over of the CPU between micro-batch threads, as records
+# "<7q" (kind, native thread id, micro-batch id, wall ns and thread CPU ns
+# right before handing over, wall ns and thread CPU ns right after getting the
+# turn back) in <prefix>.<pid>.bin; kind 1: the first turn (__enter__, only
+# the times after), 2: a yield, 3: the last hand-over (__exit__, only the
+# times before); -1 for the times not taken. Kept in memory and written
+# 4096 records at a time (and at exit).
+_TURNLOG_PATH = os.environ.get("VLLM_UBATCH_TURNLOG", "")
+_TURNLOG_RECORD = struct.Struct("<7q")
+_turnlog_buf: list[bytes] = []
+_turnlog_fd: int | None = None
+
+
+def _turnlog_flush() -> None:
+    global _turnlog_fd
+    if not _turnlog_buf:
+        return
+    if _turnlog_fd is None:
+        _turnlog_fd = os.open(
+            f"{_TURNLOG_PATH}.{os.getpid()}.bin",
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o644,
+        )
+    data = b"".join(_turnlog_buf)
+    _turnlog_buf.clear()
+    os.write(_turnlog_fd, data)
+
+
+def _turnlog(kind: int, ubatch: int, t0: int, c0: int, t1: int, c1: int) -> None:
+    _turnlog_buf.append(
+        _TURNLOG_RECORD.pack(kind, threading.get_native_id(), ubatch, t0, c0, t1, c1)
+    )
+    if len(_turnlog_buf) >= 4096:
+        _turnlog_flush()
+
+
+if _TURNLOG_PATH:
+    atexit.register(_turnlog_flush)
 
 
 class UBatchContext:
@@ -57,6 +112,8 @@ class UBatchContext:
 
         self.cpu_wait_event.wait()
         self.cpu_wait_event.clear()
+        if _TURNLOG_PATH:
+            _turnlog(1, self.id, -1, -1, time.time_ns(), time.thread_time_ns())
         self._restore_context()
         # Assume we want to start on the compute stream
         self.update_stream(self.compute_stream)
@@ -67,6 +124,8 @@ class UBatchContext:
         _CURRENT_CONTEXTS[self.id] = None
         del _THREAD_ID_TO_CONTEXT[threading.get_ident()]
         self.maybe_run_recv_hook()
+        if _TURNLOG_PATH:
+            _turnlog(3, self.id, time.time_ns(), time.thread_time_ns(), -1, -1)
         self.cpu_signal_event.set()
         self.cpu_wait_event.clear()
         return False
@@ -99,9 +158,15 @@ class UBatchContext:
         assert current_stream() == self.current_stream
         assert not self.cpu_wait_event.is_set()
 
+        if _TURNLOG_PATH:
+            t0, c0 = time.time_ns(), time.thread_time_ns()
         self.cpu_signal_event.set()
+        if _after_yield_hook is not None:
+            _after_yield_hook()
         self.cpu_wait_event.wait()
         self.cpu_wait_event.clear()
+        if _TURNLOG_PATH:
+            _turnlog(2, self.id, t0, c0, time.time_ns(), time.thread_time_ns())
         self._restore_context()
 
     def switch_to_comm(self):
