@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import itertools
+import json
 import logging
 import os
 import time
@@ -228,6 +229,14 @@ def parse_args():
     # reports rule 4.
     parser.add_argument("--kv-pace-report-port", type=int, default=None)
     parser.add_argument("--kv-pace-report-stale-ms", type=float, default=200.0)
+    # [theseus plan22] A client that keeps idle connections longer than this
+    # (vllm bench: 60 s) can send a request on one the proxy is closing, which
+    # fails with ServerDisconnectedError. 5 s is uvicorn's default.
+    parser.add_argument("--keep-alive-s", type=int, default=5)
+    # [theseus plan22] One JSON line per request: when it came in and from
+    # which client port, when its prefill, first chunk and last chunk were
+    # done, and how it ended.
+    parser.add_argument("--request-log", type=str, default=None)
 
     args = parser.parse_args()
 
@@ -332,12 +341,42 @@ async def stream_service_response(
             yield chunk
 
 
+def _log_request(entry: dict, status: str) -> None:
+    """[theseus plan22] Append a request's line to ``--request-log``."""
+    entry["end"] = time.time()
+    entry["status"] = status
+    with open(global_args.request_log, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+async def _logged_stream(entry: dict, stream):
+    """[theseus plan22] The response stream, its line written at the end."""
+    status = "client gone"  # closed from outside unless a line below runs
+    try:
+        async for chunk in stream:
+            entry.setdefault("first", time.time())
+            yield chunk
+        status = "ok"
+    except Exception as e:
+        status = type(e).__name__
+        raise
+    finally:
+        _log_request(entry, status)
+
+
 async def _handle_completions(api: str, request: Request):
+    # [theseus plan22] The request's line in --request-log.
+    entry = None
+    if global_args.request_log:
+        port = request.client.port if request.client else None
+        entry = {"start": time.time(), "client_port": port}
     try:
         # [theseus plan21] The request's TTFT starts here.
         start = time.monotonic()
         req_data = await request.json()
         request_id = str(uuid.uuid4())
+        if entry is not None:
+            entry["id"] = request_id
 
         # [theseus plan22] With the decode nodes' reports, the decode node is
         # picked first and the request waits here while all are blocked.
@@ -379,6 +418,10 @@ async def _handle_completions(api: str, request: Request):
             decode_client_info = get_next_client(request.app, "decode")
 
         logger.debug("Using %s %s", prefill_client_info, decode_client_info)
+        if entry is not None:
+            entry["prefill_done"] = time.time()
+            entry["prefill"] = prefill_client_info["host"]
+            entry["decode"] = decode_client_info["host"]
 
         # Stream response from decode service
         async def generate_stream():
@@ -390,6 +433,8 @@ async def _handle_completions(api: str, request: Request):
         stream = generate_stream()
         if passed:
             stream = _passed_stream(request.app.state, request_id, stream)
+        if entry is not None:
+            stream = _logged_stream(entry, stream)
         return StreamingResponse(stream, media_type="application/json")
 
     except Exception as e:
@@ -400,6 +445,8 @@ async def _handle_completions(api: str, request: Request):
         print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
         print(e)
         print("".join(traceback.format_exception(*exc_info)))
+        if entry is not None:
+            _log_request(entry, type(e).__name__)
         raise
 
 
@@ -429,4 +476,9 @@ if __name__ == "__main__":
 
     import uvicorn
 
-    uvicorn.run(app, host=global_args.host, port=global_args.port)
+    uvicorn.run(
+        app,
+        host=global_args.host,
+        port=global_args.port,
+        timeout_keep_alive=global_args.keep_alive_s,
+    )
