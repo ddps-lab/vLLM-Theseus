@@ -239,6 +239,11 @@ class P2pAll2AllEngine:
             return None
         bufs = self._host_counts.get(slot)
         if bufs is None:
+            if not self._host_counts:
+                logger.info(
+                    "p2p plan: send counts copied to the host with the plan "
+                    "(VLLM_P2P_PLAN_HOST_COUNTS)"
+                )
             counts = self._count_buf(slot)[0]
             bufs = (counts, torch.empty_like(counts, device="cpu", pin_memory=True))
             self._host_counts[slot] = bufs
