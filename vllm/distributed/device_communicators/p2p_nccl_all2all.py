@@ -42,6 +42,9 @@ divisible by the EP size, EPLB is not supported. ``VLLM_P2P_NCCL_DEBUG=1|2``
 prints per-layer plan/dispatch logs (2 also validates received expert ids).
 ``VLLM_P2P_PLAN_FUSED=1`` runs the plan's device part as one Triton kernel on
 CUDA (``p2p_plan_triton.py``; same counts and ordering).
+``VLLM_P2P_PLAN_HOST_COUNTS=1`` has ``begin_plan`` queue the copy of the send
+counts to pinned host memory behind the plan, so ``finish_plan_local`` reads
+them there instead of making a synchronous copy of its own (CUDA; same counts).
 """
 
 from __future__ import annotations
@@ -65,6 +68,10 @@ _DEBUG = int(os.environ.get("VLLM_P2P_NCCL_DEBUG", "0") or 0)
 
 # One Triton kernel for the plan (CUDA only; see p2p_plan_triton.py).
 _PLAN_FUSED = os.environ.get("VLLM_P2P_PLAN_FUSED", "0") == "1"
+
+# The send counts of ``finish_plan_local`` come to the host with the plan
+# (CUDA only; see the module docstring).
+_PLAN_HOST_COUNTS = os.environ.get("VLLM_P2P_PLAN_HOST_COUNTS", "0") == "1"
 
 
 def _should_log(n: int) -> bool:
@@ -121,6 +128,9 @@ class P2pAll2AllPendingPlan:
     order: torch.Tensor
     # order % num_tokens, when the plan kernel wrote it (VLLM_P2P_PLAN_FUSED).
     perm: torch.Tensor | None = None
+    # Completes once the slot's send counts are in host memory
+    # (VLLM_P2P_PLAN_HOST_COUNTS).
+    counts_landed: torch.cuda.Event | None = None
 
 
 class P2pAll2AllEngine:
@@ -190,6 +200,9 @@ class P2pAll2AllEngine:
             ).to(self.device)
         )
         self._count_bufs: dict[int, torch.Tensor] = {}
+        # VLLM_P2P_PLAN_HOST_COUNTS: per slot, the send counts on the device
+        # and where they land on the host.
+        self._host_counts: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._buffers: dict[tuple, torch.Tensor] = {}
         # Ranks without tokens of their own (the FFN role of a one-hop AFD
         # deployment) take part in every exchange but skip the plan
@@ -218,6 +231,22 @@ class P2pAll2AllEngine:
             )
             self._count_bufs[slot] = buf
         return buf
+
+    def _copy_send_counts(self, slot: int) -> torch.cuda.Event | None:
+        """VLLM_P2P_PLAN_HOST_COUNTS: queue the copy of the slot's send counts
+        to the host on the current stream."""
+        if not _PLAN_HOST_COUNTS or self.device.type != "cuda":
+            return None
+        bufs = self._host_counts.get(slot)
+        if bufs is None:
+            counts = self._count_buf(slot)[0]
+            bufs = (counts, torch.empty_like(counts, device="cpu", pin_memory=True))
+            self._host_counts[slot] = bufs
+        counts, host = bufs
+        host.copy_(counts, non_blocking=True)
+        landed = torch.cuda.Event()
+        landed.record(_current_stream(self.device))
+        return landed
 
     def begin_plan(
         self,
@@ -294,7 +323,12 @@ class P2pAll2AllEngine:
         order = torch.nonzero_static(
             dest.view(-1), size=world * num_tokens, fill_value=world * num_tokens
         ).view(-1)
-        return P2pAll2AllPendingPlan(slot=slot, num_tokens=num_tokens, order=order)
+        return P2pAll2AllPendingPlan(
+            slot=slot,
+            num_tokens=num_tokens,
+            order=order,
+            counts_landed=self._copy_send_counts(slot),
+        )
 
     def _begin_plan_fused(
         self,
@@ -329,7 +363,11 @@ class P2pAll2AllEngine:
             buf[1],
         )
         return P2pAll2AllPendingPlan(
-            slot=slot, num_tokens=num_tokens, order=buf[0], perm=buf[1]
+            slot=slot,
+            num_tokens=num_tokens,
+            order=buf[0],
+            perm=buf[1],
+            counts_landed=self._copy_send_counts(slot),
         )
 
     def exchange_counts(self, pending: P2pAll2AllPendingPlan) -> None:
@@ -356,7 +394,11 @@ class P2pAll2AllEngine:
         this rank's own plan kernels, but for no other rank.
         """
         t0 = time.perf_counter()
-        send_counts = self._count_buf(pending.slot)[0].tolist()
+        if pending.counts_landed is not None:
+            pending.counts_landed.synchronize()
+            send_counts = self._host_counts[pending.slot][1].tolist()
+        else:
+            send_counts = self._count_buf(pending.slot)[0].tolist()
         host_wait_ms = (time.perf_counter() - t0) * 1e3
         return self._make_plan(pending, send_counts, None, host_wait_ms)
 
