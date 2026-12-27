@@ -517,6 +517,8 @@ def make_nixl_scheduler(
         sched._reqs_in_batch = set()
         sched._reqs_not_processed = set()
         sched._reqs_need_save = {}
+        sched._kvhash_send = {}
+        sched._count_context = False
         sched.use_host_buffer = False
         sched.engine_id = "test-engine"
         sched.side_channel_host = "localhost"

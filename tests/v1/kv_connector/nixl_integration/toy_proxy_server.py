@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import argparse
+import asyncio
 import itertools
+import json
 import logging
 import os
 import time
@@ -34,9 +36,13 @@ async def lifespan(app: FastAPI):
                 "client": httpx.AsyncClient(
                     timeout=None,
                     base_url=prefiller_base_url,
+                    # [theseus plan22] Drop idle connections before the
+                    # server's keep-alive timeout (5 s) closes them: reusing
+                    # one the server just closed fails with httpx.ReadError.
                     limits=httpx.Limits(
                         max_connections=None,
                         max_keepalive_connections=None,
+                        keepalive_expiry=2.0,
                     ),
                 ),
                 "host": host,
@@ -53,9 +59,13 @@ async def lifespan(app: FastAPI):
                 "client": httpx.AsyncClient(
                     timeout=None,
                     base_url=decoder_base_url,
+                    # [theseus plan22] Drop idle connections before the
+                    # server's keep-alive timeout (5 s) closes them: reusing
+                    # one the server just closed fails with httpx.ReadError.
                     limits=httpx.Limits(
                         max_connections=None,
                         max_keepalive_connections=None,
+                        keepalive_expiry=2.0,
                     ),
                 ),
                 "host": host,
@@ -73,7 +83,26 @@ async def lifespan(app: FastAPI):
         f"and {len(app.state.decode_clients)} decode clients."
     )
 
+    # [theseus plan22] The decisions of the decode nodes' paced KV pull.
+    app.state.kv_reports = {}
+    app.state.kv_report_counts = {}
+    app.state.kv_reports_bad = 0
+    app.state.kv_held = []
+    app.state.kv_passed = 0
+    app.state.kv_passed_done = 0
+    transport = None
+    if global_args.kv_pace_report_port:
+        transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: _KvPaceReports(app.state),
+            local_addr=(global_args.host, global_args.kv_pace_report_port),
+        )
+        print(f"kv pace reports on udp port {global_args.kv_pace_report_port}")
+
     yield
+
+    if transport is not None:
+        transport.close()
+        _print_kv_pace(app.state, "at the end")
 
     # Shutdown: Close all clients
     for client_info in app.state.prefill_clients:
@@ -85,6 +114,88 @@ async def lifespan(app: FastAPI):
 
 # Update FastAPI app initialization to use lifespan
 app = FastAPI(lifespan=lifespan)
+
+
+class _KvPaceReports(asyncio.DatagramProtocol):
+    """[theseus plan22] One decision of a decode node's paced KV pull per
+    datagram: ``<node> <pid> <step> <rule> <bytes of KV waiting>``.
+
+    A process blocks its node while its last report is rule 4 (the KV due
+    does not fit in the TPOT SLO even in the least accurate format), so that
+    a node does not take new requests then."""
+
+    def __init__(self, state) -> None:
+        self.state = state
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        state = self.state
+        try:
+            node, pid, step, rule, waiting = data.decode().split()
+            rule_n, waiting_n, step_n = int(rule), int(waiting), int(step)
+        except ValueError:
+            state.kv_reports_bad += 1
+            return
+        reports = state.kv_reports.setdefault(node, {})
+        before = reports.get(pid)
+        blocked = rule_n == 4
+        first = before[5] if before is not None else step_n
+        reports[pid] = (
+            rule_n,
+            waiting_n,
+            step_n,
+            time.monotonic(),
+            blocked,
+            first,
+        )
+        state.kv_report_counts[node] = state.kv_report_counts.get(node, 0) + 1
+
+
+def kv_pace_blocked(reports: dict, now: float, stale_s: float) -> bool:
+    """[theseus plan22] Whether a node takes no new requests: one of its
+    processes last reported rule 4, within ``stale_s``."""
+    return any(entry[4] and now - entry[3] <= stale_s for entry in reports.values())
+
+
+async def next_open_decode(app) -> tuple[dict, float, int]:
+    """[theseus plan22] The next decode client in round-robin order whose
+    node is not blocked, waiting while all are; the seconds waited and the
+    blocked clients passed over on the way to it."""
+    state = app.state
+    stale_s = global_args.kv_pace_report_stale_ms / 1000
+    start = time.monotonic()
+    while True:
+        now = time.monotonic()
+        for passed in range(len(state.decode_clients)):
+            client = state.decode_clients[next(state.decode_iterator)]
+            reports = state.kv_reports.get(f"{client['host']}:{client['port']}", {})
+            if not kv_pace_blocked(reports, now, stale_s):
+                return client, now - start, passed
+        await asyncio.sleep(0.001)
+
+
+async def _passed_stream(state, request_id: str, stream):
+    """[theseus plan22] The response of a request passed over a blocked
+    node, noting when it has all been sent."""
+    async for chunk in stream:
+        yield chunk
+    state.kv_passed_done += 1
+    print(f"kv pace: request {request_id} done")
+
+
+def _print_kv_pace(state, when: str) -> None:
+    held = state.kv_held
+    steps = {
+        node: {pid: (entry[5], entry[2]) for pid, entry in reports.items()}
+        for node, reports in state.kv_reports.items()
+    }
+    print(
+        f"kv pace {when}: reports {state.kv_report_counts} (bad "
+        f"{state.kv_reports_bad}), (first, last) step per process {steps}, "
+        f"requests held "
+        f"{len(held)}, held ms max {max(held, default=0.0) * 1e3:.1f}, "
+        f"requests passed {state.kv_passed} (done {state.kv_passed_done})",
+        flush=True,
+    )
 
 
 def parse_args():
@@ -113,6 +224,19 @@ def parse_args():
     parser.add_argument(
         "--decoder-ports", "--decoder-port", type=int, nargs="+", default=[8200]
     )
+    # [theseus plan22] The decode nodes' paced KV pull decisions
+    # (VLLM_NIXL_KV_PULL_PACE_REPORT): no new requests to a node while it
+    # reports rule 4.
+    parser.add_argument("--kv-pace-report-port", type=int, default=None)
+    parser.add_argument("--kv-pace-report-stale-ms", type=float, default=200.0)
+    # [theseus plan22] A client that keeps idle connections longer than this
+    # (vllm bench: 60 s) can send a request on one the proxy is closing, which
+    # fails with ServerDisconnectedError. 5 s is uvicorn's default.
+    parser.add_argument("--keep-alive-s", type=int, default=5)
+    # [theseus plan22] One JSON line per request: when it came in and from
+    # which client port, when its prefill, first chunk and last chunk were
+    # done, and how it ended.
+    parser.add_argument("--request-log", type=str, default=None)
 
     args = parser.parse_args()
 
@@ -217,12 +341,59 @@ async def stream_service_response(
             yield chunk
 
 
+def _log_request(entry: dict, status: str) -> None:
+    """[theseus plan22] Append a request's line to ``--request-log``."""
+    entry["end"] = time.time()
+    entry["status"] = status
+    with open(global_args.request_log, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+async def _logged_stream(entry: dict, stream):
+    """[theseus plan22] The response stream, its line written at the end."""
+    status = "client gone"  # closed from outside unless a line below runs
+    try:
+        async for chunk in stream:
+            entry.setdefault("first", time.time())
+            yield chunk
+        status = "ok"
+    except Exception as e:
+        status = type(e).__name__
+        raise
+    finally:
+        _log_request(entry, status)
+
+
 async def _handle_completions(api: str, request: Request):
+    # [theseus plan22] The request's line in --request-log.
+    entry = None
+    if global_args.request_log:
+        port = request.client.port if request.client else None
+        entry = {"start": time.time(), "client_port": port}
     try:
         # [theseus plan21] The request's TTFT starts here.
         start = time.monotonic()
         req_data = await request.json()
         request_id = str(uuid.uuid4())
+        if entry is not None:
+            entry["id"] = request_id
+
+        # [theseus plan22] With the decode nodes' reports, the decode node is
+        # picked first and the request waits here while all are blocked.
+        decode_client_info = None
+        passed = 0
+        if global_args.kv_pace_report_port:
+            decode_client_info, held, passed = await next_open_decode(request.app)
+            if held > 0.001:
+                request.app.state.kv_held.append(held)
+                print(f"kv pace: request {request_id} held {held * 1e3:.1f} ms")
+            if passed:
+                request.app.state.kv_passed += 1
+                print(
+                    f"kv pace: request {request_id} passed {passed} blocked "
+                    f"nodes to {decode_client_info['host']}:"
+                    f"{decode_client_info['port']}"
+                )
 
         # Get the next prefill client in round-robin fashion
         prefill_client_info = get_next_client(request.app, "prefill")
@@ -243,9 +414,14 @@ async def _handle_completions(api: str, request: Request):
             req_data["kv_transfer_params"] = kv_transfer_params
 
         # Get the next decode client in round-robin fashion
-        decode_client_info = get_next_client(request.app, "decode")
+        if decode_client_info is None:
+            decode_client_info = get_next_client(request.app, "decode")
 
         logger.debug("Using %s %s", prefill_client_info, decode_client_info)
+        if entry is not None:
+            entry["prefill_done"] = time.time()
+            entry["prefill"] = prefill_client_info["host"]
+            entry["decode"] = decode_client_info["host"]
 
         # Stream response from decode service
         async def generate_stream():
@@ -254,7 +430,12 @@ async def _handle_completions(api: str, request: Request):
             ):
                 yield chunk
 
-        return StreamingResponse(generate_stream(), media_type="application/json")
+        stream = generate_stream()
+        if passed:
+            stream = _passed_stream(request.app.state, request_id, stream)
+        if entry is not None:
+            stream = _logged_stream(entry, stream)
+        return StreamingResponse(stream, media_type="application/json")
 
     except Exception as e:
         import sys
@@ -264,6 +445,8 @@ async def _handle_completions(api: str, request: Request):
         print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
         print(e)
         print("".join(traceback.format_exception(*exc_info)))
+        if entry is not None:
+            _log_request(entry, type(e).__name__)
         raise
 
 
@@ -293,4 +476,9 @@ if __name__ == "__main__":
 
     import uvicorn
 
-    uvicorn.run(app, host=global_args.host, port=global_args.port)
+    uvicorn.run(
+        app,
+        host=global_args.host,
+        port=global_args.port,
+        timeout_keep_alive=global_args.keep_alive_s,
+    )
