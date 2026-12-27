@@ -185,6 +185,8 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
         self.reqs_to_save: dict[ReqId, ReqMeta] = {}
         self.reqs_to_send: dict[ReqId, float] = {}
+        # VLLM_NIXL_KV_HASHLOG (producer): the blocks of the requests to send.
+        self.kvhash_send: dict[ReqId, list[int]] = {}
         self.reqs_in_batch: set[ReqId] = set()
         self.reqs_not_processed: set[ReqId] = set()
         # Heartbeat data grouped by remote engine, sent by D worker to P.
@@ -195,6 +197,12 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): newly finished request blocks to be matched
         # against pending D registrations on the P worker.
         self.push_finished_blocks: dict[ReqId, BlockIds] = {}
+        # [theseus plan22] Tokens this step schedules on this engine (None:
+        # not known) and the context tokens of its requests (None: not
+        # counted); the paced pull's ``two_slo`` policy computes the step's
+        # time and partial sums from them.
+        self.step_tokens: int | None = None
+        self.step_context: int | None = None
 
     def _add_new_req(
         self,
