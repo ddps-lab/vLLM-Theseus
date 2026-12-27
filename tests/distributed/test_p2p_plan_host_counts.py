@@ -37,7 +37,7 @@ def _batches(device: str) -> list[tuple[int, torch.Tensor]]:
 def test_same_plans_as_the_synchronous_copy(monkeypatch, fused: bool):
     monkeypatch.setattr(p2p, "_PLAN_FUSED", fused)
     batches = _batches("cuda")
-    plans = {}
+    plans: dict[bool, list] = {}
     for on in (False, True):
         monkeypatch.setattr(p2p, "_PLAN_HOST_COUNTS", on)
         engine = _engine("cuda")
